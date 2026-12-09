@@ -26,9 +26,9 @@ void main() async {
     yield LicenseEntryWithLineBreaks(['Inter'], license);
   });
 
-  // Bound image cache to prevent OutOfMemoryErrors during extended sessions
-  PaintingBinding.instance.imageCache.maximumSizeBytes = 30 * 1024 * 1024; // 30 MB
-  PaintingBinding.instance.imageCache.maximumSize = 100;
+  // Bound image cache to prevent OutOfMemoryErrors and GC stalls during extended sessions
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 16 * 1024 * 1024; // 16 MB
+  PaintingBinding.instance.imageCache.maximumSize = 60;
 
   StockfishLifecycleObserver.ensureRegistered();
 

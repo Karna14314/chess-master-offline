@@ -491,8 +491,10 @@ class EngineNotifier extends StateNotifier<EngineState> {
   @override
   void dispose() {
     _searchId++;
+    // Stop any active search, but keep the singleton StockfishService alive
+    // across provider rebuilds so native C++ global state is not torn down
+    // and reopened mid-process.
     _service.stopAnalysis();
-    unawaited(_service.dispose());
     super.dispose();
   }
 

@@ -69,6 +69,16 @@ class StockfishService {
   // that isn't actually running.
   bool _searchInFlight = false;
 
+  // True when a fire-and-forget stopAnalysis() sent "stop" while a search was
+  // active, until "bestmove" arrives. Prevents a subsequent command from
+  // bypassing _stopCurrentSearchAndWait() while the C++ thread is unwinding.
+  bool _stopPending = false;
+
+  // Tracks the last Threads/Hash values applied to the engine to avoid
+  // redundant setoption reallocations.
+  int _activeThreads = livePlayThreads;
+  int _activeHashMb = livePlayHashMb;
+
   bool _isSearchCancelled(int searchId) =>
       _isDisposed || searchId != _activeSearchId;
 
@@ -195,6 +205,9 @@ class StockfishService {
     _disposeFuture = null;
     _activeSearchId = 0;
     _searchInFlight = false;
+    _stopPending = false;
+    _activeThreads = livePlayThreads;
+    _activeHashMb = livePlayHashMb;
     _skipReadyOkForTesting = false;
     _readyokCount = 0;
     _lastEngineShutdownTime = null;
@@ -233,6 +246,9 @@ class StockfishService {
     _forceFallback = false;
     _isEngineBusy = false;
     _searchInFlight = false;
+    _stopPending = false;
+    _activeThreads = livePlayThreads;
+    _activeHashMb = livePlayHashMb;
     _skipReadyOkForTesting = immediateReadyOk;
     _readyokCount = 0;
     if (commandPort != null) _engineCommandPort = commandPort;
@@ -248,7 +264,11 @@ class StockfishService {
   /// than inside individual waiters) is what makes request/response generations
   /// observable by [_waitForReadyOk] and [_stopCurrentSearchAndWait].
   void _handleEngineStdoutLine(String line) {
-    if (line.trim().isEmpty) return;
+    final trimmed = line.trim();
+    if (trimmed.isEmpty) return;
+    if (trimmed.startsWith('bestmove')) {
+      _stopPending = false;
+    }
     if (line.contains('readyok')) {
       _readyokCount++;
       _isReady = true;
@@ -1448,7 +1468,7 @@ class StockfishService {
         return BasicEvaluatorService.instance.analyze(fen);
       }
 
-      if (_isEngineBusy || _searchInFlight) {
+      if (_isEngineBusy || _searchInFlight || _stopPending) {
         await _stopCurrentSearchAndWait();
       }
       if (_isSearchCancelled(searchId)) {
@@ -1828,8 +1848,16 @@ class StockfishService {
       if (_isDisposed || _useFallback) return;
       final threads = threadsOverride ?? _analysisThreads;
       final hash = hashMbOverride ?? analysisHashMb;
+      if (threads == _activeThreads && hash == _activeHashMb) return;
+      if (_searchInFlight || _isEngineBusy || _stopPending) {
+        await _stopCurrentSearchAndWait();
+      }
+      if (_isDisposed || _useFallback) return;
       _sendCommand('setoption name Threads value $threads');
       _sendCommand('setoption name Hash value $hash');
+      _activeThreads = threads;
+      _activeHashMb = hash;
+      await _waitForReadyOk(timeout: const Duration(milliseconds: 1500));
       debugPrint(
         'ENGINE CONFIG: batch analysis Threads=$threads Hash=${hash}MB '
         '(cores=${Platform.numberOfProcessors})',
@@ -1843,8 +1871,19 @@ class StockfishService {
     if (_isDisposed || _useFallback) return Future.value();
     return _executionQueue.run(() async {
       if (_isDisposed || _useFallback) return;
+      if (_activeThreads == livePlayThreads &&
+          _activeHashMb == livePlayHashMb) {
+        return;
+      }
+      if (_searchInFlight || _isEngineBusy || _stopPending) {
+        await _stopCurrentSearchAndWait();
+      }
+      if (_isDisposed || _useFallback) return;
       _sendCommand('setoption name Threads value $livePlayThreads');
       _sendCommand('setoption name Hash value $livePlayHashMb');
+      _activeThreads = livePlayThreads;
+      _activeHashMb = livePlayHashMb;
+      await _waitForReadyOk(timeout: const Duration(milliseconds: 1500));
       debugPrint(
         'ENGINE CONFIG: live play Threads=$livePlayThreads '
         'Hash=${livePlayHashMb}MB',
@@ -1874,9 +1913,12 @@ class StockfishService {
     _commandQueue.removeWhere(
       (cmd) => cmd.command.startsWith('go ') || cmd.command.startsWith('position '),
     );
-    try {
-      _engineCommandPort?.send({'type': 'stdin', 'command': 'stop'});
-    } catch (_) {}
+    if (_searchInFlight || _isEngineBusy) {
+      _stopPending = true;
+      try {
+        _engineCommandPort?.send({'type': 'stdin', 'command': 'stop'});
+      } catch (_) {}
+    }
   }
 
   /// Stop current search and wait for it to finish (for intentional search replacement).
@@ -1892,7 +1934,7 @@ class StockfishService {
       return;
     }
 
-    final searchWasInFlight = _searchInFlight;
+    final searchWasInFlight = _searchInFlight || _stopPending;
     if (!searchWasInFlight && !_isEngineBusy) return;
 
     // Only a readyok produced after isready may release the wait, and
@@ -1906,6 +1948,7 @@ class StockfishService {
       if (trimmed.startsWith('bestmove')) {
         sawBestmove = true;
         _searchInFlight = false;
+        _stopPending = false;
         // When bestmove arrives, request isready to ensure the engine has completely
         // finished processing the stop and is ready for subsequent commands.
         targetResponseCount = _readyokCount + 1;
@@ -1925,7 +1968,7 @@ class StockfishService {
     }
 
     try {
-      await completer.future.timeout(const Duration(milliseconds: 1500));
+      await completer.future.timeout(const Duration(milliseconds: 4000));
     } catch (_) {
       debugPrint('ENGINE RECOVERY → Engine stalled on stop; disabling engine');
       await _killEngineIfRunning();
@@ -1933,6 +1976,7 @@ class StockfishService {
     } finally {
       await subscription.cancel();
       _searchInFlight = false;
+      _stopPending = false;
     }
   }
 
