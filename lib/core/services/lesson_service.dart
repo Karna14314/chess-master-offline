@@ -1,7 +1,43 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:shared_preferences/shared_preferences.dart';
+
+class _ParsedLessonsPayload {
+  final List<LessonSection> sections;
+  final Map<String, LessonChapter> chapters;
+  const _ParsedLessonsPayload(this.sections, this.chapters);
+}
+
+_ParsedLessonsPayload _parseLessonsFromJsonStrings(
+  String curriculumJson,
+  String lessonsJson,
+) {
+  final Map<String, dynamic> curriculumMap = json.decode(curriculumJson);
+  final List<dynamic> rawSections = curriculumMap['sections'] as List? ?? [];
+  final sections = <LessonSection>[];
+  for (final s in rawSections) {
+    sections.add(LessonSection.fromMap(Map<String, dynamic>.from(s as Map)));
+  }
+
+  final Map<String, dynamic> chaptersMap = json.decode(lessonsJson);
+  final chapters = <String, LessonChapter>{};
+  chaptersMap.forEach((key, val) {
+    if (val is Map) {
+      chapters[key] = LessonChapter.fromMap(Map<String, dynamic>.from(val));
+    }
+  });
+  return _ParsedLessonsPayload(sections, chapters);
+}
+
+_ParsedLessonsPayload _parseLessonsFromBytes(List<Uint8List> pair) {
+  return _parseLessonsFromJsonStrings(
+    utf8.decode(pair[0]),
+    utf8.decode(pair[1]),
+  );
+}
 
 /// A major section in the Lichess curriculum (e.g., Checkmates, Tactics, Endgames).
 class LessonSection {
@@ -162,6 +198,8 @@ class LessonService {
   final Map<String, LessonChapter> _chapters = {};
   final Set<String> _completedChapterIds = {};
   bool _isLoaded = false;
+  bool _progressLoaded = false;
+  Future<void>? _loadFuture;
   SharedPreferences? _prefs;
 
   bool get isLoaded => _isLoaded;
@@ -175,32 +213,72 @@ class LessonService {
     return _chapters.length;
   }
 
-  /// Initialize and load lessons from assets and load progress from SharedPreferences
-  Future<void> initialize({String? customCurriculum, String? customLessons}) async {
-    if (_isLoaded && customCurriculum == null && customLessons == null) return;
-
+  /// Lightweight startup call: loads only completed chapter IDs from
+  /// SharedPreferences without parsing the 1.5 MB lesson catalog JSON.
+  Future<void> loadProgressOnly() async {
+    if (_progressLoaded) return;
     try {
       _prefs = await SharedPreferences.getInstance();
       _loadProgressFromPrefs();
+      _progressLoaded = true;
     } catch (_) {}
+  }
+
+  /// Initialize and load lessons from assets and load progress from SharedPreferences.
+  /// Asset UTF-8 decoding and JSON parsing run in a background isolate.
+  Future<void> initialize({String? customCurriculum, String? customLessons}) async {
+    if (_isLoaded && customCurriculum == null && customLessons == null) return;
+    if (customCurriculum == null && customLessons == null && _loadFuture != null) {
+      return _loadFuture!;
+    }
+    final future = _initializeImpl(
+      customCurriculum: customCurriculum,
+      customLessons: customLessons,
+    );
+    if (customCurriculum == null && customLessons == null) {
+      _loadFuture = future;
+    }
+    try {
+      await future;
+    } finally {
+      if (customCurriculum == null && customLessons == null) {
+        _loadFuture = null;
+      }
+    }
+  }
+
+  Future<void> _initializeImpl({String? customCurriculum, String? customLessons}) async {
+    await loadProgressOnly();
 
     try {
-      final String curriculumStr;
-      final String lessonsStr;
-
-      if (customCurriculum != null) {
-        curriculumStr = customCurriculum;
-      } else {
-        curriculumStr = await rootBundle.loadString('assets/lessons/curriculum.json');
+      if (customCurriculum != null || customLessons != null) {
+        final curriculumStr = customCurriculum ??
+            await rootBundle.loadString('assets/lessons/curriculum.json');
+        final lessonsStr = customLessons ??
+            await rootBundle.loadString('assets/lessons/lessons_data.json');
+        loadFromRawData(curriculumStr, lessonsStr);
+        return;
       }
 
-      if (customLessons != null) {
-        lessonsStr = customLessons;
-      } else {
-        lessonsStr = await rootBundle.loadString('assets/lessons/lessons_data.json');
-      }
-
-      loadFromRawData(curriculumStr, lessonsStr);
+      final curriculumData = await rootBundle.load('assets/lessons/curriculum.json');
+      final lessonsData = await rootBundle.load('assets/lessons/lessons_data.json');
+      final parsed = await compute(_parseLessonsFromBytes, [
+        curriculumData.buffer.asUint8List(
+          curriculumData.offsetInBytes,
+          curriculumData.lengthInBytes,
+        ),
+        lessonsData.buffer.asUint8List(
+          lessonsData.offsetInBytes,
+          lessonsData.lengthInBytes,
+        ),
+      ]);
+      _sections
+        ..clear()
+        ..addAll(parsed.sections);
+      _chapters
+        ..clear()
+        ..addAll(parsed.chapters);
+      _isLoaded = true;
     } catch (_) {
       // In standalone tests or non-bundle environments, fallback to File IO
       _ensureLoadedFromFileSync();
@@ -224,22 +302,13 @@ class LessonService {
 
   /// Load and parse curriculum and lesson maps from JSON strings
   void loadFromRawData(String curriculumJson, String lessonsJson) {
-    _sections.clear();
-    _chapters.clear();
-
-    final Map<String, dynamic> curriculumMap = json.decode(curriculumJson);
-    final List<dynamic> rawSections = curriculumMap['sections'] as List? ?? [];
-    for (final s in rawSections) {
-      _sections.add(LessonSection.fromMap(Map<String, dynamic>.from(s as Map)));
-    }
-
-    final Map<String, dynamic> chaptersMap = json.decode(lessonsJson);
-    chaptersMap.forEach((key, val) {
-      if (val is Map) {
-        _chapters[key] = LessonChapter.fromMap(Map<String, dynamic>.from(val));
-      }
-    });
-
+    final parsed = _parseLessonsFromJsonStrings(curriculumJson, lessonsJson);
+    _sections
+      ..clear()
+      ..addAll(parsed.sections);
+    _chapters
+      ..clear()
+      ..addAll(parsed.chapters);
     _isLoaded = true;
   }
 

@@ -10,15 +10,13 @@ import 'package:chess_master/screens/game/game_screen.dart';
 import 'package:chess_master/screens/analysis/analysis_screen.dart';
 import 'package:chess/chess.dart' as chess;
 import 'package:chess_master/models/game_model.dart';
-import 'package:chess_master/models/game_session.dart';
 import 'package:chess_master/data/repositories/game_session_repository.dart';
 
-final gameHistoryProvider = FutureProvider<List<GameSession>>((ref) async {
+final gameHistoryProvider = FutureProvider<List<GameSessionSummary>>((
+  ref,
+) async {
   final repo = ref.read(gameSessionRepositoryProvider);
-  // v90 stability: cap rows. Each session carries full PGN + move history and
-  // sqflite decodes the whole result set via StandardMessageCodec — unbounded
-  // loads OOM low-end devices (readBytes crash). 200 is well beyond real use.
-  return await repo.getRealGamesHistory(limit: 200);
+  return await repo.getRealGamesHistorySummaries(limit: 30, offset: 0);
 });
 
 /// Game history screen showing saved games
@@ -30,9 +28,79 @@ class GameHistoryScreen extends ConsumerStatefulWidget {
 }
 
 class _GameHistoryScreenState extends ConsumerState<GameHistoryScreen> {
+  static const int _pageSize = 30;
+
   String _filterGameMode = 'all'; // 'all', 'bot', 'local'
   String _filterResult = 'all'; // 'all', 'win', 'loss', 'draw'
   String _filterStatus = 'all'; // 'all', 'completed', 'unfinished', 'analysed'
+
+  List<GameSessionSummary> _games = [];
+  bool _isLoading = true;
+  bool _isLoadingMore = false;
+  bool _hasMore = true;
+  Object? _error;
+  int _loadGeneration = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadInitial();
+  }
+
+  Future<void> _loadInitial() async {
+    final gen = ++_loadGeneration;
+    setState(() {
+      _isLoading = true;
+      _error = null;
+    });
+    try {
+      final repo = ref.read(gameSessionRepositoryProvider);
+      final page = await repo.getRealGamesHistorySummaries(
+        limit: _pageSize,
+        offset: 0,
+        gameModeFilter: _filterGameMode,
+        statusFilter: _filterStatus,
+        resultFilter: _filterResult,
+      );
+      if (!mounted || gen != _loadGeneration) return;
+      setState(() {
+        _games = page;
+        _hasMore = page.length == _pageSize;
+        _isLoading = false;
+      });
+    } catch (e) {
+      if (!mounted || gen != _loadGeneration) return;
+      setState(() {
+        _error = e;
+        _isLoading = false;
+      });
+    }
+  }
+
+  Future<void> _loadMore() async {
+    if (_isLoadingMore || !_hasMore || _isLoading) return;
+    final gen = _loadGeneration;
+    setState(() => _isLoadingMore = true);
+    try {
+      final repo = ref.read(gameSessionRepositoryProvider);
+      final page = await repo.getRealGamesHistorySummaries(
+        limit: _pageSize,
+        offset: _games.length,
+        gameModeFilter: _filterGameMode,
+        statusFilter: _filterStatus,
+        resultFilter: _filterResult,
+      );
+      if (!mounted || gen != _loadGeneration) return;
+      setState(() {
+        _games = [..._games, ...page];
+        _hasMore = page.length == _pageSize;
+        _isLoadingMore = false;
+      });
+    } catch (_) {
+      if (!mounted || gen != _loadGeneration) return;
+      setState(() => _isLoadingMore = false);
+    }
+  }
 
   void _showFilterSheet() {
     showModalBottomSheet(
@@ -171,7 +239,7 @@ class _GameHistoryScreenState extends ConsumerState<GameHistoryScreen> {
                     child: ElevatedButton(
                       onPressed: () {
                         Navigator.pop(context);
-                        setState(() {}); // Update main screen
+                        _loadInitial();
                       },
                       child: const Text('Apply Filters'),
                     ),
@@ -187,7 +255,30 @@ class _GameHistoryScreenState extends ConsumerState<GameHistoryScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final gamesAsync = ref.watch(gameHistoryProvider);
+    Widget body;
+    if (_isLoading) {
+      body = const Center(child: CircularProgressIndicator());
+    } else if (_error != null) {
+      body = Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.error_outline, size: 48, color: Colors.red),
+            const SizedBox(height: 16),
+            Text('Error loading games: $_error'),
+            const SizedBox(height: 16),
+            ElevatedButton(
+              onPressed: _loadInitial,
+              child: const Text('Retry'),
+            ),
+          ],
+        ),
+      );
+    } else if (_games.isEmpty) {
+      body = _buildEmptyState(context);
+    } else {
+      body = _buildGameList(context, _games);
+    }
 
     return Scaffold(
       appBar: AppBar(
@@ -201,84 +292,13 @@ class _GameHistoryScreenState extends ConsumerState<GameHistoryScreen> {
           ),
           IconButton(
             icon: const Icon(Icons.refresh),
-            onPressed: () => ref.refresh(gameHistoryProvider),
+            onPressed: _loadInitial,
             tooltip: 'Refresh',
           ),
         ],
       ),
-      body: gamesAsync.when(
-        loading: () => const Center(child: CircularProgressIndicator()),
-        error:
-            (error, stack) => Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Icon(Icons.error_outline, size: 48, color: Colors.red),
-                  const SizedBox(height: 16),
-                  Text('Error loading games: $error'),
-                  const SizedBox(height: 16),
-                  ElevatedButton(
-                    onPressed: () => ref.refresh(gameHistoryProvider),
-                    child: const Text('Retry'),
-                  ),
-                ],
-              ),
-            ),
-        data: (games) {
-          final filteredGames = _filterGames(games);
-
-          if (filteredGames.isEmpty) {
-            return _buildEmptyState(context);
-          }
-          return _buildGameList(context, filteredGames);
-        },
-      ),
+      body: body,
     );
-  }
-
-  List<GameSession> _filterGames(List<GameSession> games) {
-    return games.where((game) {
-      // Filter by mode
-      if (_filterGameMode != 'all') {
-        final effectiveMode =
-            game.gameMode == GameMode.localMultiplayer ? 'local' : 'bot';
-        if (effectiveMode != _filterGameMode) return false;
-      }
-
-      // Filter by status
-      if (_filterStatus == 'completed') {
-        if (!game.isCompleted) return false;
-      } else if (_filterStatus == 'unfinished') {
-        if (game.isCompleted) return false;
-      } else if (_filterStatus == 'analysed') {
-        if (game.analysisData == null) return false;
-      }
-
-      // Filter by result
-      if (_filterResult != 'all') {
-        if (game.result == null) return false;
-
-        if (_filterResult == 'draw') {
-          if (game.result != GameResult.draw) return false;
-        } else if (_filterResult == 'win') {
-          final won =
-              (game.playerColor == PlayerColor.white &&
-                  game.result == GameResult.whiteWins) ||
-              (game.playerColor == PlayerColor.black &&
-                  game.result == GameResult.blackWins);
-          if (!won) return false;
-        } else if (_filterResult == 'loss') {
-          final lost =
-              (game.playerColor == PlayerColor.white &&
-                  game.result == GameResult.blackWins) ||
-              (game.playerColor == PlayerColor.black &&
-                  game.result == GameResult.whiteWins);
-          if (!lost) return false;
-        }
-      }
-
-      return true;
-    }).toList();
   }
 
   Widget _buildEmptyState(BuildContext context) {
@@ -310,9 +330,9 @@ class _GameHistoryScreenState extends ConsumerState<GameHistoryScreen> {
     );
   }
 
-  Widget _buildGameList(BuildContext context, List<GameSession> games) {
+  Widget _buildGameList(BuildContext context, List<GameSessionSummary> games) {
     // Group games by date
-    final groupedGames = <String, List<GameSession>>{};
+    final groupedGames = <String, List<GameSessionSummary>>{};
     final dateFormat = DateFormat('MMM d, yyyy');
 
     for (final game in games) {
@@ -321,10 +341,26 @@ class _GameHistoryScreenState extends ConsumerState<GameHistoryScreen> {
       groupedGames.putIfAbsent(dateKey, () => []).add(game);
     }
 
+    final itemCount = groupedGames.length + (_hasMore ? 1 : 0);
+
     return ListView.builder(
       padding: const EdgeInsets.all(16),
-      itemCount: groupedGames.length,
+      itemCount: itemCount,
       itemBuilder: (context, index) {
+        if (index == groupedGames.length) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            child: Center(
+              child:
+                  _isLoadingMore
+                      ? const CircularProgressIndicator()
+                      : OutlinedButton(
+                        onPressed: _loadMore,
+                        child: const Text('Load more games'),
+                      ),
+            ),
+          );
+        }
         final dateKey = groupedGames.keys.elementAt(index);
         final dateGames = groupedGames[dateKey]!;
 
@@ -379,8 +415,19 @@ class _GameHistoryScreenState extends ConsumerState<GameHistoryScreen> {
   Future<void> _loadGame(
     BuildContext context,
     WidgetRef ref,
-    GameSession game,
+    GameSessionSummary summary,
   ) async {
+    final repo = ref.read(gameSessionRepositoryProvider);
+    final game = await repo.getSession(summary.id);
+    if (game == null) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Game could not be loaded.')),
+        );
+      }
+      return;
+    }
+
     final isCompleted = game.isCompleted;
 
     if (isCompleted) {
@@ -426,11 +473,12 @@ class _GameHistoryScreenState extends ConsumerState<GameHistoryScreen> {
           ),
         );
         // Refresh so a freshly analysed game shows under the Analysed filter.
-        ref.invalidate(gameHistoryProvider);
+        await _loadInitial();
       }
       return;
     }
 
+    if (!context.mounted) return;
     // Resume game
     final confirm = await showDialog<bool>(
       context: context,
@@ -470,7 +518,7 @@ class _GameHistoryScreenState extends ConsumerState<GameHistoryScreen> {
   Future<void> _deleteGame(
     BuildContext context,
     WidgetRef ref,
-    GameSession game,
+    GameSessionSummary game,
   ) async {
     final confirm = await showDialog<bool>(
       context: context,
@@ -495,7 +543,10 @@ class _GameHistoryScreenState extends ConsumerState<GameHistoryScreen> {
     if (confirm != true) return;
 
     await ref.read(gameSessionRepositoryProvider).deleteSession(game.id);
-    ref.invalidate(gameHistoryProvider);
+    if (!mounted) return;
+    setState(() {
+      _games = _games.where((g) => g.id != game.id).toList();
+    });
 
     if (context.mounted) {
       ScaffoldMessenger.of(
@@ -583,7 +634,7 @@ class _FilterChip extends StatelessWidget {
 
 /// Game card widget
 class _GameCard extends StatelessWidget {
-  final GameSession game;
+  final GameSessionSummary game;
   final VoidCallback onTap;
   final VoidCallback onDelete;
 
@@ -606,7 +657,7 @@ class _GameCard extends StatelessWidget {
     final opponentText =
         game.gameMode == GameMode.localMultiplayer
             ? 'Friend'
-            : 'Bot (${game.difficulty.elo})';
+            : 'Bot (${game.difficultyElo})';
     final displayName = customName ?? 'Game vs $opponentText';
 
     // Determine result display
@@ -727,7 +778,7 @@ class _GameCard extends StatelessWidget {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      '${game.moveHistory.length} moves • ${game.playerColor == PlayerColor.white ? '♔' : '♚'} as ${game.playerColor.name.capitalize()} • ${timeFormat.format(dateTime)}',
+                      '${game.moveCount} moves • ${game.playerColor == PlayerColor.white ? '♔' : '♚'} as ${game.playerColor.name.capitalize()} • ${timeFormat.format(dateTime)}',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(

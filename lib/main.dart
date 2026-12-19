@@ -11,7 +11,6 @@ import 'package:chess_master/core/services/notification_service.dart';
 import 'package:chess_master/core/services/daily_puzzle_notification_service.dart';
 import 'package:chess_master/screens/puzzles/daily_puzzle_screen.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
-import 'package:chess_master/core/services/opening_service.dart';
 import 'package:chess_master/core/services/stockfish_lifecycle_observer.dart';
 import 'package:chess_master/core/services/lesson_service.dart';
 import 'package:chess_master/screens/main_screen.dart';
@@ -97,17 +96,13 @@ void main() async {
         debugPrint('Audio initialization failed: $e');
       }
 
-      // Opening Playbook & Lesson Services (loads Lichess assets)
+      // Load only lightweight lesson completion flags at startup. The 1.52 MB
+      // lesson catalog and 237 KB opening book load lazily off-thread when
+      // their screens or game analysis open, avoiding startup ANRs/GC pauses.
       try {
-        await OpeningService.instance.initialize();
+        await LessonService.instance.loadProgressOnly();
       } catch (e) {
-        debugPrint('OpeningService initialization failed: $e');
-      }
-
-      try {
-        await LessonService.instance.initialize();
-      } catch (e) {
-        debugPrint('LessonService initialization failed: $e');
+        debugPrint('LessonService progress load failed: $e');
       }
     });
   });

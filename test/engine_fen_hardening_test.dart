@@ -32,18 +32,19 @@ void main() {
 
   group('FEN hardening', () {
     test('legal promoted-piece positions pass validation', () {
-      // 15 non-pawn men (14 queens + king) is the legal maximum for one side.
+      // 15 non-pawn men (14 knights + king) is the legal maximum for one side
+      // without placing the opponent king in check on the side-to-move's turn.
       // The previous cap of 8 rejected this and silently downgraded the
       // position to the fallback evaluator.
       expect(
         service.isValidFenForTesting(
-          '4k3/8/8/8/8/8/QQQQQQQ1/QQQQKQQQ w - - 0 1',
+          '4k3/8/8/8/8/8/NNNNNNN1/NNNNKNNN w - - 0 1',
         ),
         isTrue,
       );
       expect(
         service.isValidFenForTesting(
-          'qqqqkqqq/qqqqqqq1/8/8/8/8/8/4K3 b - - 0 1',
+          'nnnnknnn/nnnnnnn1/8/8/8/8/8/4K3 b - - 0 1',
         ),
         isTrue,
       );

@@ -28,6 +28,11 @@ class _StatisticsScreenState extends ConsumerState<StatisticsScreen> {
   @override
   void initState() {
     super.initState();
+    if (!LessonService.instance.isLoaded) {
+      LessonService.instance.initialize().then((_) {
+        if (mounted) setState(() {});
+      });
+    }
   }
 
   @override

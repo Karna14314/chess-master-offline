@@ -201,7 +201,7 @@ class EngineNotifier extends StateNotifier<EngineState> {
             moves: moves,
           )
           .timeout(
-            Duration(milliseconds: difficulty.thinkTimeMs * 2 + 2000),
+            Duration(milliseconds: difficulty.thinkTimeMs * 2 + 3500),
             onTimeout: () {
               _service.stopAnalysis();
               throw TimeoutException('Engine timed out');

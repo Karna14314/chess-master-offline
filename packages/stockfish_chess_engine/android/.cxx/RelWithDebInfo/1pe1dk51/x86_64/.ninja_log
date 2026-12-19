@@ -1,0 +1,27 @@
+# ninja log v5
+58	8288	8193969960992118	CMakeFiles/stockfish_chess_engine.dir/fixes/small_fixes.cpp.o	4eecec78debb3c47
+26	8743	8193969965536550	CMakeFiles/stockfish_chess_engine.dir/fixes/stream_fix.cpp.o	7bd64e71fd0f2e40
+114	9650	8193969974301860	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/memory.cpp.o	5ae99ad220fcbe6f
+261	9862	8193969976934679	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/movepick.cpp.o	6da9895010eb213b
+6	10818	8193969985994769	CMakeFiles/stockfish_chess_engine.dir/stockfish_chess_engine.cpp.o	9d513a15b4556b
+75	10869	8193969986717796	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/bitboard.cpp.o	62c61b1121b0d3eb
+237	11070	8193969988737163	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/nnue/features/half_ka_v2_hm.cpp.o	3d9e76eaccf2d29e
+135	12211	8193970000011671	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/evaluate.cpp.o	9262c3f4faa0810b
+176	12233	8193970000222977	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/movegen.cpp.o	13381e40b5de6fe7
+346	12285	8193970000791583	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/score.cpp.o	6774b51c8d4d5d5a
+281	15117	8193970028791475	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/nnue/nnue_misc.cpp.o	6fa1714ed534bc30
+43	15665	8193970034085439	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/benchmark.cpp.o	977ed6591a53b1a5
+154	15976	8193970037476510	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/main.cpp.o	ef5c966cdca1629f
+300	16247	8193970039737588	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/position.cpp.o	728e39f764a0e28f
+216	16732	8193970045288565	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/nnue/network.cpp.o	8cbd91bb0f615c61
+196	17569	8193970053776878	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/misc.cpp.o	6902d7c62a4cf378
+9863	22165	8193970099977634	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/tt.cpp.o	cd946c2f8527662c
+9651	22360	8193970101793398	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/timeman.cpp.o	4c3651d29662396
+10871	22818	8193970106396783	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/ucioption.cpp.o	9e4b33c283fb7a1e
+10826	23570	8193970114024047	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/tune.cpp.o	6490fbf17f3363dc
+95	25561	8193970133371330	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/engine.cpp.o	cba6e001bf03ca21
+324	26643	8193970144474059	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/search.cpp.o	963475262b26b903
+8744	28291	8193970160990434	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/thread.cpp.o	4b7cba880fe5f9bf
+11070	31368	8193970191839676	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/uci.cpp.o	1a09d89b3eb04227
+8361	32847	8193970206670029	CMakeFiles/stockfish_chess_engine.dir/Stockfish/src/syzygy/tbprobe.cpp.o	f7122556bd3c74c3
+32847	33243	8193970210523495	C:/Users/chait/Projects/chess/build/stockfish_chess_engine/intermediates/cxx/RelWithDebInfo/1pe1dk51/obj/x86_64/libstockfish_chess_engine.so	ad2985c71d92a498

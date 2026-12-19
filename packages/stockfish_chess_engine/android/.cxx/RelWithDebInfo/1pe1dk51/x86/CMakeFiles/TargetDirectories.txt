@@ -1,0 +1,3 @@
+C:/Users/chait/Projects/chess/packages/stockfish_chess_engine/android/.cxx/RelWithDebInfo/1pe1dk51/x86/CMakeFiles/stockfish_chess_engine.dir
+C:/Users/chait/Projects/chess/packages/stockfish_chess_engine/android/.cxx/RelWithDebInfo/1pe1dk51/x86/CMakeFiles/edit_cache.dir
+C:/Users/chait/Projects/chess/packages/stockfish_chess_engine/android/.cxx/RelWithDebInfo/1pe1dk51/x86/CMakeFiles/rebuild_cache.dir

@@ -9,6 +9,7 @@ import 'package:chess_master/providers/settings_provider.dart';
 import 'package:chess_master/providers/statistics_provider.dart';
 import 'package:chess_master/providers/game_session_viewmodel.dart';
 import 'package:chess_master/screens/game/game_screen.dart';
+import 'package:chess_master/screens/main_screen.dart';
 
 /// Onboarding screen for first-time players.
 /// Features welcome message, skill level picker, feature highlights, and privacy positioning.
@@ -89,8 +90,11 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
     } catch (_) {}
 
     if (mounted) {
-      Navigator.pushReplacement(
-        context,
+      final navigator = Navigator.of(context);
+      navigator.pushReplacement(
+        MaterialPageRoute(builder: (context) => const MainScreen()),
+      );
+      navigator.push(
         MaterialPageRoute(builder: (context) => const GameScreen()),
       );
     }

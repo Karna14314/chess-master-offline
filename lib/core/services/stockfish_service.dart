@@ -69,6 +69,16 @@ class StockfishService {
   // that isn't actually running.
   bool _searchInFlight = false;
 
+  // True only after a "go ..." command was actually handed to
+  // _engineCommandPort (not merely added to _commandQueue). If stopAnalysis()
+  // drops a queued "go" before dispatch, no "bestmove" will ever arrive.
+  bool _goSentToPort = false;
+
+  // Callback invoked if stopAnalysis() cancels a search whose "go" was dropped
+  // before reaching the engine isolate, so the waiter completes immediately
+  // instead of hanging until its full timeout.
+  VoidCallback? _onQueuedSearchDropped;
+
   // True when a fire-and-forget stopAnalysis() sent "stop" while a search was
   // active, until "bestmove" arrives. Prevents a subsequent command from
   // bypassing _stopCurrentSearchAndWait() while the C++ thread is unwinding.
@@ -128,7 +138,7 @@ class StockfishService {
   DateTime? _lastEngineShutdownTime;
   bool _lastEngineShutdownWasClean = true;
   static const Duration _engineRestartCooldown = Duration(milliseconds: 500);
-  static const Duration _uncleanEngineRestartCooldown = Duration(seconds: 5);
+  static const Duration _uncleanEngineRestartCooldown = Duration(seconds: 10);
 
   // Flag to simulate binary check failure for testing or if on unsupported platform
   bool _forceFallback = false;
@@ -205,6 +215,8 @@ class StockfishService {
     _disposeFuture = null;
     _activeSearchId = 0;
     _searchInFlight = false;
+    _goSentToPort = false;
+    _onQueuedSearchDropped = null;
     _stopPending = false;
     _activeThreads = livePlayThreads;
     _activeHashMb = livePlayHashMb;
@@ -246,6 +258,8 @@ class StockfishService {
     _forceFallback = false;
     _isEngineBusy = false;
     _searchInFlight = false;
+    _goSentToPort = false;
+    _onQueuedSearchDropped = null;
     _stopPending = false;
     _activeThreads = livePlayThreads;
     _activeHashMb = livePlayHashMb;
@@ -268,6 +282,8 @@ class StockfishService {
     if (trimmed.isEmpty) return;
     if (trimmed.startsWith('bestmove')) {
       _stopPending = false;
+      _goSentToPort = false;
+      _searchInFlight = false;
     }
     if (line.contains('readyok')) {
       _readyokCount++;
@@ -607,6 +623,9 @@ class StockfishService {
         try {
           // The plugin's stdin setter appends a newline itself. Sending one
           // here produced an extra blank UCI command on every write.
+          if (cmd.command.startsWith('go ')) {
+            _goSentToPort = true;
+          }
           _engineCommandPort?.send({'type': 'stdin', 'command': cmd.command});
           // Small delay between commands to prevent overwhelming the engine
           await Future.delayed(const Duration(milliseconds: 10));
@@ -992,6 +1011,26 @@ class StockfishService {
       if (fullmove == null || fullmove <= 0) return false;
     }
 
+    // Reject illegal positions where the opponent king is already in check.
+    // Stockfish assumes the side to move cannot capture the enemy king; in
+    // release builds (-DNDEBUG), capturing the king clears its bitboard and
+    // causes out-of-bounds SIGSEGV in NNUE (tzcnt(0) == 64) / search / do_move.
+    // check_validity: false is required because Chess.fromFEN otherwise
+    // silently replaces invalid FENs with the starting position.
+    try {
+      final board = chess_lib.Chess.fromFEN(
+        sanitizeFen(fen),
+        check_validity: false,
+      );
+      final opponent =
+          board.turn == chess_lib.Color.WHITE
+              ? chess_lib.Color.BLACK
+              : chess_lib.Color.WHITE;
+      if (board.king_attacked(opponent)) return false;
+    } catch (_) {
+      return false;
+    }
+
     return true;
   }
 
@@ -1238,6 +1277,11 @@ class StockfishService {
         //
         // Never combine depth and movetime in one "go" command (ISSUE-006).
         goSent = true;
+        _onQueuedSearchDropped = () {
+          if (!completer.isCompleted) {
+            completer.complete(_cancelledBestMoveResult());
+          }
+        };
         if (thinkTimeMs != null) {
           _searchInFlight = true;
           _sendCommand('go movetime $thinkTimeMs');
@@ -1259,7 +1303,6 @@ class StockfishService {
             debugPrint(
               'ENGINE RECOVERY → Search timeout for FEN: $fen, using fallback for this move',
             );
-            _sendCommand('stop');
             await _stopCurrentSearchAndWait();
             if (_isSearchCancelled(searchId)) {
               return _cancelledBestMoveResult();
@@ -1268,6 +1311,7 @@ class StockfishService {
           },
         );
       } finally {
+        _onQueuedSearchDropped = null;
         await subscription?.cancel();
         if (_searchInFlight) {
           await _stopCurrentSearchAndWait();
@@ -1468,6 +1512,7 @@ class StockfishService {
         return BasicEvaluatorService.instance.analyze(fen);
       }
 
+      final wasStopped = _searchInFlight || _stopPending;
       if (_isEngineBusy || _searchInFlight || _stopPending) {
         await _stopCurrentSearchAndWait();
       }
@@ -1481,15 +1526,7 @@ class StockfishService {
       StreamSubscription<String>? subscription;
 
       try {
-        // Stop any lingering search from a previous call BEFORE attaching our
-        // listener, so a stale bestmove line cannot be consumed by this analysis.
-        final wasStopped = _searchInFlight;
-        await _stopCurrentSearchAndWait();
-        if (_isSearchCancelled(searchId)) {
-          return _cancelledAnalysisResult();
-        }
-
-        // Reset engine state before new analysis to prevent SIGSEGV from stale TT entries.
+        // Reset engine state before new analysis to prevent stale TT entries.
         // Only send ucinewgame when we actually stopped a previous search, to avoid
         // unnecessary engine overhead on the common first-call path.
         //
@@ -1717,6 +1754,11 @@ class StockfishService {
 
         goSent = true;
         _searchInFlight = true;
+        _onQueuedSearchDropped = () {
+          if (!completer.isCompleted) {
+            completer.complete(_cancelledAnalysisResult());
+          }
+        };
         // Node-bounded search caps total work regardless of device speed.
         // (Reproducibility comes from the completed-iteration capture in the
         // bestmove handler, not from the search bound itself.)
@@ -1735,7 +1777,6 @@ class StockfishService {
               'ENGINE RECOVERY → Analysis timeout after ${analysisBudget.inMilliseconds}ms '
               'for FEN: $fen, using fallback',
             );
-            _sendCommand('stop');
             await _stopCurrentSearchAndWait();
             _sendCommand('setoption name MultiPV value 1');
             if (_isSearchCancelled(searchId)) {
@@ -1757,6 +1798,7 @@ class StockfishService {
 
         return searchResult;
       } finally {
+        _onQueuedSearchDropped = null;
         await subscription?.cancel();
         if (_searchInFlight) {
           await _stopCurrentSearchAndWait();
@@ -1782,7 +1824,9 @@ class StockfishService {
       if (_isDisposed || _useFallback) return;
       // Never configure strength while a search is running: a setoption
       // delivered to an active C++ search thread is a crash trigger.
-      if (_searchInFlight) await _stopCurrentSearchAndWait();
+      if (_searchInFlight || _isEngineBusy || _stopPending) {
+        await _stopCurrentSearchAndWait();
+      }
       if (_isDisposed || _useFallback) return;
       _currentElo = clampedElo;
       _sendCommand('setoption name UCI_LimitStrength value true');
@@ -1798,7 +1842,9 @@ class StockfishService {
     return _executionQueue.run(() async {
       if (_isDisposed || _useFallback) return;
       // See setSkillLevel: never reconfigure while a search is in flight.
-      if (_searchInFlight) await _stopCurrentSearchAndWait();
+      if (_searchInFlight || _isEngineBusy || _stopPending) {
+        await _stopCurrentSearchAndWait();
+      }
       if (_isDisposed || _useFallback) return;
       _currentElo = 3190;
       _sendCommand('setoption name UCI_LimitStrength value false');
@@ -1910,14 +1956,25 @@ class StockfishService {
     if (_useFallback) return;
     // Purge any pending go or position commands from the cancelled search so they do
     // not fire into the engine later.
+    final removedGo = _commandQueue.any((cmd) => cmd.command.startsWith('go '));
     _commandQueue.removeWhere(
-      (cmd) => cmd.command.startsWith('go ') || cmd.command.startsWith('position '),
+      (cmd) =>
+          cmd.command.startsWith('go ') || cmd.command.startsWith('position '),
     );
-    if (_searchInFlight || _isEngineBusy) {
+    if (_goSentToPort) {
       _stopPending = true;
       try {
         _engineCommandPort?.send({'type': 'stdin', 'command': 'stop'});
       } catch (_) {}
+    } else if (_engineCommandPort != null && removedGo) {
+      // The queued "go" was stripped before reaching the engine isolate, so no
+      // "bestmove" will ever arrive; release the waiter cleanly instead of
+      // stalling _stopCurrentSearchAndWait() for 4s and killing the engine.
+      _searchInFlight = false;
+      _stopPending = false;
+      final dropCallback = _onQueuedSearchDropped;
+      _onQueuedSearchDropped = null;
+      dropCallback?.call();
     }
   }
 
@@ -1948,6 +2005,7 @@ class StockfishService {
       if (trimmed.startsWith('bestmove')) {
         sawBestmove = true;
         _searchInFlight = false;
+        _goSentToPort = false;
         _stopPending = false;
         // When bestmove arrives, request isready to ensure the engine has completely
         // finished processing the stop and is ready for subsequent commands.
@@ -1962,8 +2020,9 @@ class StockfishService {
       }
     });
 
-    _sendCommand('stop');
-    if (sawBestmove) {
+    if (searchWasInFlight) {
+      _sendCommand('stop');
+    } else {
       _sendCommand('isready');
     }
 
@@ -1976,6 +2035,7 @@ class StockfishService {
     } finally {
       await subscription.cancel();
       _searchInFlight = false;
+      _goSentToPort = false;
       _stopPending = false;
     }
   }
@@ -2198,6 +2258,11 @@ class StockfishService {
     _isReady = false;
     _isEngineBusy = false;
     _searchInFlight = false;
+    _goSentToPort = false;
+    _stopPending = false;
+    _onQueuedSearchDropped = null;
+    _activeThreads = livePlayThreads;
+    _activeHashMb = livePlayHashMb;
 
     _lastEngineShutdownTime = DateTime.now();
     _lastEngineShutdownWasClean = cleanShutdown;

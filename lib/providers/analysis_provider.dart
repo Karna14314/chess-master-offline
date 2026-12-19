@@ -509,6 +509,11 @@ class AnalysisNotifier extends StateNotifier<AnalysisState> {
       final accumulator = GameAnalysisAccumulator();
       final board = chess.Chess.fromFEN(state.startingFen);
 
+      // Ensure opening book is loaded (off-thread) before identifying openings
+      // and granting book-move immunity.
+      await OpeningService.instance.initialize();
+      if (_isDisposed || token != _analysisToken) return;
+
       // Identify game opening and ECO code using Master Opening Book
       final allMovesSan = moves.map((m) => m.san).toList();
       final identifiedOpening = OpeningService.instance.identifyOpening(

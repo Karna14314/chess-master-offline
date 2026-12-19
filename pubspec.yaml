@@ -1,7 +1,7 @@
 name: chess_master
 description: ChessMaster Offline - Play chess against AI with analysis and puzzles.
 publish_to: 'none'
-version: 1.0.100+100
+version: 1.0.101+101
 
 environment:
   sdk: ^3.7.0-0
@@ -17,8 +17,9 @@ dependencies:
   # Chess Logic
   chess: ^0.8.1
 
-  # Stockfish Engine
-  stockfish_chess_engine: ^0.8.2
+  # Stockfish Engine (vendored locally with mobile stack-overflow fix)
+  stockfish_chess_engine:
+    path: packages/stockfish_chess_engine
 
   # Storage
   sqflite: ^2.4.1

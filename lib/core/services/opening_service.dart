@@ -1,7 +1,26 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/services.dart' show rootBundle;
 import '../models/opening_book.dart';
+
+List<OpeningEntry> _parseOpeningsJson(String jsonString) {
+  final List<dynamic> decoded = json.decode(jsonString);
+  final result = <OpeningEntry>[];
+  for (final item in decoded) {
+    if (item is Map<String, dynamic>) {
+      result.add(OpeningEntry.fromMap(item));
+    } else if (item is Map) {
+      result.add(OpeningEntry.fromMap(Map<String, dynamic>.from(item)));
+    }
+  }
+  return result;
+}
+
+List<OpeningEntry> _parseOpeningsFromBytes(Uint8List bytes) {
+  return _parseOpeningsJson(utf8.decode(bytes));
+}
 
 /// Comprehensive Master Opening Playbook and offline opening database.
 ///
@@ -29,20 +48,45 @@ class OpeningService {
 
   final List<OpeningEntry> _openings = [];
   bool _isLoaded = false;
+  Future<void>? _loadFuture;
 
   bool get isLoaded => _isLoaded;
 
-  /// Ensure data is loaded (reads from assets or local filesystem)
+  /// Ensure data is loaded (reads from assets or local filesystem).
+  /// Decoding runs in a background isolate to avoid blocking the UI/platform thread.
   Future<void> initialize([String? customJson]) async {
     if (_isLoaded && customJson == null) return;
+    if (customJson == null && _loadFuture != null) {
+      return _loadFuture!;
+    }
+    final future = _initializeImpl(customJson);
+    if (customJson == null) {
+      _loadFuture = future;
+    }
+    try {
+      await future;
+    } finally {
+      if (customJson == null) {
+        _loadFuture = null;
+      }
+    }
+  }
+
+  Future<void> _initializeImpl(String? customJson) async {
     try {
       final String content;
       if (customJson != null) {
         content = customJson;
-      } else {
-        content = await rootBundle.loadString('assets/lessons/openings.json');
+        loadFromJsonString(content);
+        return;
       }
-      loadFromJsonString(content);
+      final bytes = await rootBundle.load('assets/lessons/openings.json');
+      final raw = bytes.buffer.asUint8List(bytes.offsetInBytes, bytes.lengthInBytes);
+      final parsed = await compute(_parseOpeningsFromBytes, raw);
+      _openings
+        ..clear()
+        ..addAll(parsed);
+      _isLoaded = true;
     } catch (_) {
       // In standalone tests or non-bundle environments, fallback to File IO
       _ensureLoadedFromFileSync();
@@ -62,15 +106,10 @@ class OpeningService {
 
   /// Parse and populate openings from a JSON string
   void loadFromJsonString(String jsonString) {
-    final List<dynamic> decoded = json.decode(jsonString);
-    _openings.clear();
-    for (final item in decoded) {
-      if (item is Map<String, dynamic>) {
-        _openings.add(OpeningEntry.fromMap(item));
-      } else if (item is Map) {
-        _openings.add(OpeningEntry.fromMap(Map<String, dynamic>.from(item)));
-      }
-    }
+    final parsed = _parseOpeningsJson(jsonString);
+    _openings
+      ..clear()
+      ..addAll(parsed);
     _isLoaded = true;
   }
 

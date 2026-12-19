@@ -729,6 +729,10 @@ class DatabaseService {
 
   // ==================== EVAL CACHE OPERATIONS ====================
 
+  static const int _maxEvalCacheRows = 3000;
+  static const int _evalCachePruneInterval = 50;
+  int _evalCacheWritesSincePrune = 0;
+
   /// Cache a position evaluation result
   Future<void> cacheEvaluation({
     required String fen,
@@ -749,7 +753,24 @@ class DatabaseService {
         'engine_lines': engineLines,
         'is_mate': isMate ? 1 : 0,
         'mate_in': mateIn,
+        'created_at': DateTime.now().millisecondsSinceEpoch ~/ 1000,
       }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+      _evalCacheWritesSincePrune++;
+      if (_evalCacheWritesSincePrune >= _evalCachePruneInterval) {
+        _evalCacheWritesSincePrune = 0;
+        await db.rawDelete(
+          '''
+          DELETE FROM eval_cache
+          WHERE rowid NOT IN (
+            SELECT rowid FROM eval_cache
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT ?
+          )
+          ''',
+          [_maxEvalCacheRows],
+        );
+      }
     } catch (e) {
       debugPrint('Error caching eval: $e');
     }

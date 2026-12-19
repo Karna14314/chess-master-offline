@@ -1,0 +1,1 @@
+C:\Users\chait\Projects\chess\build\stockfish_chess_engine\intermediates\cxx\RelWithDebInfo\1pe1dk51\obj\arm64-v8a

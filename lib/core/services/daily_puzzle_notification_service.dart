@@ -12,6 +12,7 @@ class DailyPuzzleNotificationService {
   final FlutterLocalNotificationsPlugin _notificationsPlugin;
   final Clock _clock;
   bool _initialized = false;
+  bool _timeZonesInitialized = false;
 
   DailyPuzzleNotificationService({
     FlutterLocalNotificationsPlugin? notificationsPlugin,
@@ -24,18 +25,22 @@ class DailyPuzzleNotificationService {
 
   Clock get clock => _clock;
 
-  Future<void> initialize({
-    void Function(NotificationResponse)? onNotificationTap,
-  }) async {
-    if (_initialized) return;
-
+  Future<void> _ensureTimeZonesInitialized() async {
+    if (_timeZonesInitialized) return;
     try {
       tz.initializeTimeZones();
       final String timeZoneName = await FlutterTimezone.getLocalTimezone();
       tz.setLocalLocation(tz.getLocation(timeZoneName));
+      _timeZonesInitialized = true;
     } catch (e) {
       debugPrint('Timezone initialization failed: $e');
     }
+  }
+
+  Future<void> initialize({
+    void Function(NotificationResponse)? onNotificationTap,
+  }) async {
+    if (_initialized) return;
 
     const androidSettings = AndroidInitializationSettings('@mipmap/ic_launcher');
     const darwinSettings = DarwinInitializationSettings();
@@ -127,6 +132,7 @@ class DailyPuzzleNotificationService {
     bool isTodaySolved = false,
   }) async {
     if (!_initialized) await initialize();
+    await _ensureTimeZonesInitialized();
 
     try {
       // Cancel previous scheduled notifications (IDs 1001-1007)

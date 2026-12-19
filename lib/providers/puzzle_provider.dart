@@ -13,9 +13,10 @@ import 'package:chess_master/core/services/audio_service.dart';
 import 'package:chess_master/providers/statistics_provider.dart';
 import 'package:chess_master/providers/streak_provider.dart';
 
-/// Parse puzzles in a separate isolate
-List<Puzzle> _parsePuzzles(String jsonString) {
-  final List<dynamic> jsonList = json.decode(jsonString);
+/// Parse puzzles in a separate isolate directly from raw UTF-8 bytes so the
+/// main/platform thread never allocates a 2.45 MB UTF-16 JSON string.
+List<Puzzle> _parsePuzzlesFromBytes(Uint8List bytes) {
+  final List<dynamic> jsonList = json.decode(utf8.decode(bytes));
   return jsonList.map((j) => Puzzle.fromJson(j)).toList();
 }
 
@@ -267,13 +268,15 @@ class PuzzleNotifier extends StateNotifier<PuzzleGameState> {
 
     try {
       debugPrint('🧩 Loading puzzles from assets...');
-      final String jsonString = await rootBundle.loadString(
-        'assets/puzzles/puzzles.json',
+      final ByteData data = await rootBundle.load('assets/puzzles/puzzles.json');
+      final Uint8List bytes = data.buffer.asUint8List(
+        data.offsetInBytes,
+        data.lengthInBytes,
       );
-      debugPrint('🧩 JSON loaded, size: ${jsonString.length} bytes');
+      debugPrint('🧩 Asset bytes loaded, size: ${bytes.length} bytes');
 
-      // Use compute to parse JSON in background isolate to prevent UI jank
-      _cachedPuzzles = await compute(_parsePuzzles, jsonString);
+      // Decode UTF-8 and parse JSON in a background isolate to avoid UI/GC stalls
+      _cachedPuzzles = await compute(_parsePuzzlesFromBytes, bytes);
       _allPuzzles = _cachedPuzzles ?? [];
 
       debugPrint('🧩 Successfully loaded ${_allPuzzles.length} puzzles');

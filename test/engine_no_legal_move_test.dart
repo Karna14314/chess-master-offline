@@ -33,6 +33,15 @@ class _MockGameSessionRepository implements GameSessionRepository {
   Future<List<GameSession>> getRealGamesHistory({int? limit}) async => [];
 
   @override
+  Future<List<GameSessionSummary>> getRealGamesHistorySummaries({
+    int limit = 30,
+    int offset = 0,
+    String gameModeFilter = 'all',
+    String statusFilter = 'all',
+    String resultFilter = 'all',
+  }) async => [];
+
+  @override
   Future<void> deleteSession(String id) async {}
 
   @override
