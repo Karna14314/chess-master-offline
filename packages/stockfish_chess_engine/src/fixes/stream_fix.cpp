@@ -4,7 +4,7 @@
 
 bool FakeStream::try_get_line(std::string& val) {
     std::unique_lock<std::mutex> lock(mutex_guard);
-    if (string_queue.empty() || closed) return false;
+    if (string_queue.empty() || closed.load(std::memory_order_relaxed)) return false;
     val = string_queue.front();
     string_queue.pop();
     return true;
@@ -12,21 +12,25 @@ bool FakeStream::try_get_line(std::string& val) {
 
 void FakeStream::close() {
     std::lock_guard<std::mutex> lock(mutex_guard);
-    closed = true;
-    mutex_signal.notify_one();
+    closed.store(true, std::memory_order_release);
+    mutex_signal.notify_all();
 }
 void FakeStream::reopen() {
     std::lock_guard<std::mutex> lock(mutex_guard);
-    if (!closed) return;
-    closed = false;
-    mutex_signal.notify_one();
+    if (!closed.load(std::memory_order_relaxed)) return;
+    closed.store(false, std::memory_order_release);
+    mutex_signal.notify_all();
 }
 void FakeStream::clear() {
     std::lock_guard<std::mutex> lock(mutex_guard);
     std::queue<std::string> empty;
     std::swap(string_queue, empty);
 }
-bool FakeStream::is_closed() { return closed; }
+bool FakeStream::is_closed() { return closed.load(std::memory_order_acquire); }
+void FakeStream::set_max_queue_size(size_t limit) {
+    std::lock_guard<std::mutex> lock(mutex_guard);
+    max_queue_size = limit;
+}
 
 std::streambuf* FakeStream::rdbuf() { return nullptr; }
 

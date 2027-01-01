@@ -75,8 +75,9 @@ void main() async {
           },
         );
 
-        final plugin = FlutterLocalNotificationsPlugin();
-        final launchDetails = await plugin.getNotificationAppLaunchDetails();
+        final launchDetails =
+            await DailyPuzzleNotificationService.instance
+                .getNotificationAppLaunchDetails();
         if (launchDetails?.didNotificationLaunchApp == true &&
             launchDetails?.notificationResponse?.payload == 'daily_puzzle') {
           appNavigatorKey.currentState?.push(

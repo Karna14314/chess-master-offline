@@ -4,7 +4,6 @@ import 'package:chess_master/core/theme/app_theme.dart';
 import 'package:chess_master/screens/analysis/analysis_screen.dart';
 import 'package:chess_master/screens/analysis/pgn_import_screen.dart';
 import 'package:chess_master/data/repositories/game_session_repository.dart';
-import 'package:chess_master/models/game_session.dart';
 import 'package:chess_master/core/constants/app_constants.dart';
 import 'package:chess_master/providers/game_session_viewmodel.dart';
 import 'package:chess_master/widgets/shared/app_card.dart';
@@ -13,18 +12,48 @@ import 'package:chess_master/widgets/shared/mini_board.dart';
 import 'package:chess_master/screens/history/game_history_screen.dart';
 
 /// Enhanced analysis menu screen matching the new requirements
-class AnalysisMenuScreen extends ConsumerWidget {
+class AnalysisMenuScreen extends ConsumerStatefulWidget {
   final bool showAppBar;
   const AnalysisMenuScreen({super.key, this.showAppBar = false});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final gameSession = ref.watch(gameSessionProvider);
-    final hasActiveGame =
-        gameSession != null && gameSession.moveHistory.isNotEmpty;
+  ConsumerState<AnalysisMenuScreen> createState() => _AnalysisMenuScreenState();
+}
+
+class _AnalysisMenuScreenState extends ConsumerState<AnalysisMenuScreen> {
+  Future<List<GameSessionSummary>>? _recentGamesFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshRecentGames();
+  }
+
+  void _refreshRecentGames() {
+    _recentGamesFuture = ref
+        .read(gameSessionRepositoryProvider)
+        .getRealGamesHistorySummaries(limit: 5);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hasActiveGame = ref.watch(
+      gameSessionProvider.select((s) => s != null && s.moveHistory.isNotEmpty),
+    );
+
+    // Refresh cached recent-games summaries only when a game changes ID or completes,
+    // avoiding full-table SQLite/StandardMessageCodec churn on every board tap or move.
+    ref.listen<(String?, bool?)>(
+      gameSessionProvider.select((s) => (s?.id, s?.isCompleted)),
+      (previous, next) {
+        if (previous != next && mounted) {
+          setState(_refreshRecentGames);
+        }
+      },
+    );
 
     return Scaffold(
-      appBar: showAppBar
+      appBar: widget.showAppBar
           ? AppBar(
               backgroundColor: Theme.of(context).colorScheme.surface,
               elevation: 0,
@@ -59,6 +88,11 @@ class AnalysisMenuScreen extends ConsumerWidget {
                       icon: Icons.grid_on_outlined,
                       color: AppTheme.primaryColor,
                       onTap: () {
+                        final gameSession = ref.read(gameSessionProvider);
+                        if (gameSession == null ||
+                            gameSession.moveHistory.isEmpty) {
+                          return;
+                        }
                         Navigator.push(
                           context,
                           MaterialPageRoute(
@@ -66,6 +100,7 @@ class AnalysisMenuScreen extends ConsumerWidget {
                                 (context) => AnalysisScreen(
                                   moves: gameSession.moveHistory,
                                   startingFen: gameSession.startingFen,
+                                  gameId: gameSession.id,
                                 ),
                           ),
                         );
@@ -95,7 +130,9 @@ class AnalysisMenuScreen extends ConsumerWidget {
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      _SectionHeader(title: 'Recent Analyses'),
+                      const Expanded(
+                        child: _SectionHeader(title: 'Recent Analyses'),
+                      ),
                       TextButton(
                         onPressed: () {
                           Navigator.push(
@@ -120,11 +157,9 @@ class AnalysisMenuScreen extends ConsumerWidget {
             ),
           ),
 
-          // History list
-          FutureBuilder<List<GameSession>>(
-            future: ref
-                .read(gameSessionRepositoryProvider)
-                .getRealGamesHistory(limit: 5),
+          // History list (lightweight summaries cached in state)
+          FutureBuilder<List<GameSessionSummary>>(
+            future: _recentGamesFuture,
             builder: (context, snapshot) {
               if (snapshot.connectionState == ConnectionState.waiting) {
                 return const SliverToBoxAdapter(
@@ -192,9 +227,9 @@ class AnalysisMenuScreen extends ConsumerWidget {
                       horizontal: 16.0,
                       vertical: 6.0,
                     ),
-                    child: _SavedGameCard(
+                    child: _SavedGameSummaryCard(
                       game: game,
-                      onTap: () => _analyzeGameSession(context, game),
+                      onTap: () => _openSummaryForAnalysis(context, game),
                     ),
                   );
                 }, childCount: games.length),
@@ -207,8 +242,15 @@ class AnalysisMenuScreen extends ConsumerWidget {
     );
   }
 
-  void _analyzeGameSession(BuildContext context, GameSession session) {
-    if (session.moveHistory.isEmpty) {
+  Future<void> _openSummaryForAnalysis(
+    BuildContext context,
+    GameSessionSummary summary,
+  ) async {
+    final session = await ref
+        .read(gameSessionRepositoryProvider)
+        .getSession(summary.id);
+    if (!context.mounted) return;
+    if (session == null || session.moveHistory.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('No moves available for this game.')),
       );
@@ -222,6 +264,7 @@ class AnalysisMenuScreen extends ConsumerWidget {
             (context) => AnalysisScreen(
               moves: session.moveHistory,
               startingFen: session.startingFen,
+              gameId: session.id,
             ),
       ),
     );
@@ -315,31 +358,22 @@ class _AnalysisOptionCard extends StatelessWidget {
   }
 }
 
-class _SavedGameCard extends StatelessWidget {
-  final GameSession game;
+class _SavedGameSummaryCard extends StatelessWidget {
+  final GameSessionSummary game;
   final VoidCallback onTap;
 
-  const _SavedGameCard({required this.game, required this.onTap});
+  const _SavedGameSummaryCard({required this.game, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
-    final dateStr = game.startedAt.toString().split(' ')[0];
+    final dateStr = game.lastMoveTime.toString().split(' ')[0];
     final result = game.result?.displayName ?? 'Ongoing';
 
-    String opponent;
-    bool isHuman = false;
-
-    if (game.gameMode == GameMode.localMultiplayer) {
-      opponent = 'Local Game';
-      isHuman = true;
-    } else if (game.gameMode == GameMode.bot) {
-      opponent =
-          game.whitePlayerName.contains('Bot')
-              ? game.whitePlayerName
-              : game.blackPlayerName;
-    } else {
-      opponent = 'Unknown';
-    }
+    final bool isHuman = game.gameMode == GameMode.localMultiplayer;
+    final String opponent =
+        game.gameMode == GameMode.bot
+            ? 'Bot (${game.difficultyElo})'
+            : 'Unknown';
 
     // Determine badge color and icon for result
     final Color badgeColor;
@@ -365,9 +399,8 @@ class _SavedGameCard extends StatelessWidget {
       child: Row(
         children: [
           MiniBoard(
-            fen: game.startingFen,
             size: 52,
-            isFlipped: game.isFlipped,
+            isFlipped: game.playerColor == PlayerColor.black,
             borderRadius: AppTheme.radiusSm,
           ),
           const SizedBox(width: AppTheme.space12),
@@ -392,7 +425,7 @@ class _SavedGameCard extends StatelessWidget {
                   children: [
                     AppBadge.status(label: result, color: badgeColor, icon: badgeIcon),
                     Text(
-                      '• ${game.moveHistory.length} moves',
+                      '• ${game.moveCount} moves',
                       style: TextStyle(
                         fontSize: 12,
                         color: AppTheme.textSecondaryFor(context),
@@ -406,14 +439,11 @@ class _SavedGameCard extends StatelessWidget {
           Column(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
-              if (game.whiteAccuracy != null)
-                Text(
-                  '${game.whiteAccuracy!.toStringAsFixed(1)}%',
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.bold,
-                    color: _getAccuracyColor(game.whiteAccuracy!),
-                  ),
+              if (game.isAnalysed)
+                const Icon(
+                  Icons.analytics_outlined,
+                  size: 16,
+                  color: AppTheme.emeraldGreen,
                 ),
               const SizedBox(height: 4),
               Text(
@@ -428,13 +458,5 @@ class _SavedGameCard extends StatelessWidget {
         ],
       ),
     );
-  }
-
-  Color _getAccuracyColor(double accuracy) {
-    if (accuracy >= 90) return AppTheme.royalBlue;
-    if (accuracy >= 80) return AppTheme.emeraldGreen;
-    if (accuracy >= 70) return AppTheme.amberGold;
-    if (accuracy >= 50) return Colors.orange;
-    return AppTheme.crimsonRed;
   }
 }

@@ -153,6 +153,8 @@ class StockfishService {
   Isolate? _engineIsolate;
   SendPort? _engineCommandPort;
   ReceivePort? _engineResponsePort;
+  ReceivePort? _engineDeathPort;
+  ReceivePort? _engineExitPort;
   StreamSubscription<dynamic>? _engineResponseSubscription;
 
   // Initialization lifecycle
@@ -232,6 +234,8 @@ class StockfishService {
     _engineIsolate = null;
     _engineCommandPort = null;
     _engineResponsePort = null;
+    _engineDeathPort = null;
+    _engineExitPort = null;
     _engineResponseSubscription = null;
     _isolateDisposeWasClean = false;
     _commandQueue.clear();
@@ -2137,6 +2141,7 @@ class StockfishService {
 
     // Set up a death and exit detection port
     final deathPort = ReceivePort();
+    _engineDeathPort = deathPort;
     isolate.addErrorListener(deathPort.sendPort);
     deathPort.listen((message) {
       if (_engineSessionId != sessionId) {
@@ -2148,6 +2153,9 @@ class StockfishService {
       _isEngineBusy = false;
       _engineCommandPort = null;
       _engineIsolate = null;
+      _engineDeathPort = null;
+      _engineExitPort?.close();
+      _engineExitPort = null;
       _lastEngineShutdownTime = DateTime.now();
       _lastEngineShutdownWasClean = false;
       _enableFallback('Isolate error: $message');
@@ -2155,6 +2163,7 @@ class StockfishService {
     });
 
     final exitPort = ReceivePort();
+    _engineExitPort = exitPort;
     isolate.addOnExitListener(exitPort.sendPort);
     exitPort.listen((_) {
       if (!_isDisposed && _engineSessionId == sessionId && !_useFallback) {
@@ -2163,6 +2172,9 @@ class StockfishService {
         _isEngineBusy = false;
         _engineCommandPort = null;
         _engineIsolate = null;
+        _engineExitPort = null;
+        _engineDeathPort?.close();
+        _engineDeathPort = null;
         _lastEngineShutdownTime = DateTime.now();
         _lastEngineShutdownWasClean = false;
         _enableFallback('Isolate exited unexpectedly');
@@ -2255,6 +2267,10 @@ class StockfishService {
     _engineCommandPort = null;
     _engineResponsePort?.close();
     _engineResponsePort = null;
+    _engineDeathPort?.close();
+    _engineDeathPort = null;
+    _engineExitPort?.close();
+    _engineExitPort = null;
     _isReady = false;
     _isEngineBusy = false;
     _searchInFlight = false;
@@ -2272,12 +2288,89 @@ class StockfishService {
   }
 }
 
+/// Coalesces high-frequency `info depth` lines per MultiPV slot inside the
+/// engine isolate before sending them across IPC to the UI isolate.
+/// Control lines (`bestmove`, `readyok`, `uciok`, `id`, `option`, `info string`)
+/// flush buffered `info` lines first and are always forwarded immediately.
+@visibleForTesting
+class StdoutInfoThrottler {
+  final Duration minInterval;
+  final DateTime Function() _now;
+  final Map<int, Map<String, String>> _pendingByDepth = {};
+  final RegExp _depthRegex = RegExp(r'^info depth (\d+)\b');
+  final RegExp _multiPvRegex = RegExp(r'\bmultipv (\d+)\b');
+  DateTime _lastFlush;
+
+  StdoutInfoThrottler({
+    this.minInterval = const Duration(milliseconds: 60),
+    DateTime Function()? clock,
+  }) : _now = clock ?? DateTime.now,
+       _lastFlush = DateTime.fromMillisecondsSinceEpoch(0);
+
+  void reset() {
+    _pendingByDepth.clear();
+    _lastFlush = DateTime.fromMillisecondsSinceEpoch(0);
+  }
+
+  List<String> accept(String line) {
+    final trimmed = line.trim();
+    if (trimmed.isEmpty) return const [];
+
+    if (trimmed.startsWith('info depth')) {
+      // Drop pure currmove/nodes chatter that neither play nor analysis uses.
+      if (!trimmed.contains(' pv ') && !trimmed.contains(' score ')) {
+        return const [];
+      }
+      final depthMatch = _depthRegex.firstMatch(trimmed);
+      final depth = depthMatch != null ? int.parse(depthMatch.group(1)!) : 0;
+      final pvMatch = _multiPvRegex.firstMatch(trimmed);
+      final pvKey = pvMatch != null ? pvMatch.group(1)! : '1';
+      final slot = _pendingByDepth.putIfAbsent(depth, () => {});
+      slot[pvKey] = line;
+
+      // Bound memory/batch size to at most the 2 deepest pending iterations.
+      while (_pendingByDepth.length > 2) {
+        final oldestDepth = _pendingByDepth.keys.reduce((a, b) => a < b ? a : b);
+        _pendingByDepth.remove(oldestDepth);
+      }
+
+      final now = _now();
+      if (now.difference(_lastFlush) >= minInterval) {
+        return _flush(now);
+      }
+      return const [];
+    }
+
+    // Flush latest buffered MultiPV info lines before forwarding any control line
+    // (especially `bestmove`) so final search results stay complete and exact.
+    if (_pendingByDepth.isNotEmpty) {
+      final out = _flush(_now());
+      out.add(line);
+      return out;
+    }
+    return [line];
+  }
+
+  List<String> _flush(DateTime now) {
+    _lastFlush = now;
+    final depths = _pendingByDepth.keys.toList()..sort();
+    final out = <String>[];
+    for (final depth in depths) {
+      out.addAll(_pendingByDepth[depth]!.values);
+    }
+    _pendingByDepth.clear();
+    return out;
+  }
+}
+
 /// Entry point for the Stockfish engine isolate
 void _stockfishIsolateEntryPoint(SendPort sendPort) {
   final commandPort = ReceivePort();
   sendPort.send(commandPort.sendPort);
 
   Stockfish? stockfish;
+  StreamSubscription<String>? stdoutSub;
+  final throttler = StdoutInfoThrottler();
   // Commands are processed strictly in order. In particular, an `init` must
   // not construct a new native engine while a previous one is still shutting
   // down, and a `dispose` ack must be sent only after the native UCI loop has
@@ -2289,6 +2382,9 @@ void _stockfishIsolateEntryPoint(SendPort sendPort) {
 
     switch (type) {
       case 'init':
+        await stdoutSub?.cancel();
+        stdoutSub = null;
+        throttler.reset();
         final previous = stockfish;
         stockfish = null;
         if (previous != null) {
@@ -2297,8 +2393,10 @@ void _stockfishIsolateEntryPoint(SendPort sendPort) {
         try {
           final engine = Stockfish();
           stockfish = engine;
-          engine.stdout.listen((line) {
-            sendPort.send({'type': 'stdout', 'line': line});
+          stdoutSub = engine.stdout.listen((line) {
+            for (final forwarded in throttler.accept(line)) {
+              sendPort.send({'type': 'stdout', 'line': forwarded});
+            }
           });
 
           // Signal readiness only once the engine actually reaches the
@@ -2347,6 +2445,9 @@ void _stockfishIsolateEntryPoint(SendPort sendPort) {
         }
         break;
       case 'dispose':
+        await stdoutSub?.cancel();
+        stdoutSub = null;
+        throttler.reset();
         final engine = stockfish;
         stockfish = null;
         var clean = false;

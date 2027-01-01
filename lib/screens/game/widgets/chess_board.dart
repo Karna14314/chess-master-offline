@@ -119,7 +119,7 @@ class _ChessBoardState extends ConsumerState<ChessBoard>
       duration: const Duration(milliseconds: 200),
     );
     _moveController.addStatusListener((status) {
-      if (status == AnimationStatus.completed) {
+      if (status == AnimationStatus.completed && mounted) {
         setState(() {
           _animatingMoveFrom = null;
           _animatingMoveTo = null;

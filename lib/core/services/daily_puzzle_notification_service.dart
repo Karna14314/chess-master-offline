@@ -60,6 +60,10 @@ class DailyPuzzleNotificationService {
     }
   }
 
+  Future<NotificationAppLaunchDetails?> getNotificationAppLaunchDetails() {
+    return _notificationsPlugin.getNotificationAppLaunchDetails();
+  }
+
   Future<bool> hasSystemPermission() async {
     try {
       final android = _notificationsPlugin
