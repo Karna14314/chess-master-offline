@@ -11,6 +11,8 @@ class AudioService {
   AudioPlayer? _capturePlayer;
   AudioPlayer? _checkPlayer;
   AudioPlayer? _gameEndPlayer;
+  AudioPlayer? _gameStartPlayer;
+  AudioPlayer? _lowTimePlayer;
 
   bool _enabled = true;
   bool _initialized = false;
@@ -55,6 +57,8 @@ class AudioService {
   AudioPlayer? get capturePlayer => _capturePlayer ??= _createPlayerSafe('chess_capture');
   AudioPlayer? get checkPlayer => _checkPlayer ??= _createPlayerSafe('chess_check');
   AudioPlayer? get gameEndPlayer => _gameEndPlayer ??= _createPlayerSafe('chess_game_end');
+  AudioPlayer? get gameStartPlayer => _gameStartPlayer ??= _createPlayerSafe('chess_game_start');
+  AudioPlayer? get lowTimePlayer => _lowTimePlayer ??= _createPlayerSafe('chess_low_time');
 
   /// Set up audio context for low latency playback and background music mixing
   void _configureAudioContext() {
@@ -77,9 +81,14 @@ class AudioService {
       runZonedGuarded(
         () async {
           try {
-            final players = [movePlayer, capturePlayer, checkPlayer, gameEndPlayer]
-                .whereType<AudioPlayer>()
-                .toList();
+            final players = [
+              movePlayer,
+              capturePlayer,
+              checkPlayer,
+              gameEndPlayer,
+              gameStartPlayer,
+              lowTimePlayer,
+            ].whereType<AudioPlayer>().toList();
 
             for (final player in players) {
               try {
@@ -97,6 +106,8 @@ class AudioService {
               if (capturePlayer != null) await capturePlayer!.setSource(AssetSource('sounds/capture.mp3'));
               if (checkPlayer != null) await checkPlayer!.setSource(AssetSource('sounds/check.mp3'));
               if (gameEndPlayer != null) await gameEndPlayer!.setSource(AssetSource('sounds/game_end.mp3'));
+              if (gameStartPlayer != null) await gameStartPlayer!.setSource(AssetSource('sounds/game_start.mp3'));
+              if (lowTimePlayer != null) await lowTimePlayer!.setSource(AssetSource('sounds/low_time.mp3'));
             } catch (e) {
               debugPrint('Audio preload sources warning: $e');
             }
@@ -172,7 +183,7 @@ class AudioService {
 
   /// Play game start sound
   Future<void> playGameStart() async {
-    _playSound(movePlayer, AssetSource('sounds/game_start.mp3'));
+    _playSound(gameStartPlayer, AssetSource('sounds/game_start.mp3'));
   }
 
   /// Play game end sound
@@ -182,7 +193,7 @@ class AudioService {
 
   /// Play low time warning
   Future<void> playLowTime() async {
-    _playSound(movePlayer, AssetSource('sounds/low_time.mp3'));
+    _playSound(lowTimePlayer, AssetSource('sounds/low_time.mp3'));
   }
 
   /// Play sound based on move type
@@ -219,10 +230,18 @@ class AudioService {
     try {
       _gameEndPlayer?.dispose();
     } catch (_) {}
+    try {
+      _gameStartPlayer?.dispose();
+    } catch (_) {}
+    try {
+      _lowTimePlayer?.dispose();
+    } catch (_) {}
     _movePlayer = null;
     _capturePlayer = null;
     _checkPlayer = null;
     _gameEndPlayer = null;
+    _gameStartPlayer = null;
+    _lowTimePlayer = null;
   }
 }
 

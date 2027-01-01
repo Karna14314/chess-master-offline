@@ -35,10 +35,42 @@ class HomeScreen extends ConsumerStatefulWidget {
 }
 
 class _HomeScreenState extends ConsumerState<HomeScreen> {
+  Future<List<GameSessionSummary>>? _unfinishedGamesFuture;
+  Future<List<GameSessionSummary>>? _completedGamesFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshGameSummaries();
+  }
+
+  void _refreshGameSummaries() {
+    final repository = ref.read(gameSessionRepositoryProvider);
+    _unfinishedGamesFuture = repository.getRealGamesHistorySummaries(
+      limit: 1,
+      statusFilter: 'unfinished',
+    );
+    _completedGamesFuture = repository.getRealGamesHistorySummaries(
+      limit: 1,
+      statusFilter: 'completed',
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final textPrimary = AppTheme.textPrimaryFor(context);
     final textSecondary = AppTheme.textSecondaryFor(context);
+
+    // Refresh cached home-screen DB summaries only when a game starts,
+    // switches ID, or finishes — never on every move, selection, or timer tick.
+    ref.listen<(String?, bool?)>(
+      gameSessionProvider.select((s) => (s?.id, s?.isCompleted)),
+      (previous, next) {
+        if (previous != next && mounted) {
+          setState(_refreshGameSummaries);
+        }
+      },
+    );
 
     return Scaffold(
       body: SafeArea(
@@ -144,21 +176,25 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   /// Hero card: "Play Bot" with last-used opponent or "Resume game"
   Widget _buildHeroCard(BuildContext context) {
-    final activeSession = ref.watch(gameSessionProvider);
-    final repository = ref.read(gameSessionRepositoryProvider);
+    final activeSession = ref.watch(
+      gameSessionProvider.select(
+        (s) => (s != null && !s.isCompleted) ? s.id : null,
+      ),
+    );
+    final currentSession =
+        activeSession != null ? ref.read(gameSessionProvider) : null;
 
-    // Check for unfinished game in repository or activeSession
-    return FutureBuilder<List<GameSession>>(
-      future: repository.getUnfinishedGames(limit: 1),
+    if (currentSession != null && !currentSession.isCompleted) {
+      return _buildResumeHeroCard(context, currentSession);
+    }
+
+    // Check cached lightweight summary for any unfinished persisted game
+    return FutureBuilder<List<GameSessionSummary>>(
+      future: _unfinishedGamesFuture,
       builder: (context, snapshot) {
-        final unfinishedList = snapshot.data ?? [];
-        final unfinishedGame = (activeSession != null && !activeSession.isCompleted)
-            ? activeSession
-            : (unfinishedList.isNotEmpty ? unfinishedList.first : null);
-
-        if (unfinishedGame != null) {
-          // Unfinished game -> "Resume Game" hero card
-          return _buildResumeHeroCard(context, unfinishedGame);
+        final unfinishedList = snapshot.data ?? const [];
+        if (unfinishedList.isNotEmpty) {
+          return _buildResumeSummaryHeroCard(context, unfinishedList.first);
         }
 
         // Default -> "Play Bot" hero card with last-used opponent (default Rusty 400)
@@ -166,6 +202,113 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
         return _buildPlayBotHeroCard(context, bot);
       },
+    );
+  }
+
+  Widget _buildResumeSummaryHeroCard(
+    BuildContext context,
+    GameSessionSummary summary,
+  ) {
+    final textPrimary = AppTheme.textPrimaryFor(context);
+    final textSecondary = AppTheme.textSecondaryFor(context);
+    final opponentName = summary.gameMode == GameMode.bot
+        ? 'Bot (${summary.difficultyElo})'
+        : 'Friend';
+
+    Future<void> resume() async {
+      final session = await ref
+          .read(gameSessionRepositoryProvider)
+          .getSession(summary.id);
+      if (!context.mounted) return;
+      if (session != null && !session.isCompleted) {
+        ref.read(gameSessionProvider.notifier).resumeSession(session);
+        Navigator.push(
+          context,
+          MaterialPageRoute(builder: (context) => const GameScreen()),
+        );
+      } else {
+        setState(_refreshGameSummaries);
+      }
+    }
+
+    return PremiumCard(
+      onTap: resume,
+      gradient: LinearGradient(
+        colors: [
+          AppTheme.primaryColor.withValues(alpha: 0.25),
+          AppTheme.surfaceLevel1(context),
+        ],
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+      ),
+      borderColor: AppTheme.primaryColor.withValues(alpha: 0.5),
+      child: Row(
+        children: [
+          MiniBoard(
+            size: 64,
+            isFlipped: summary.playerColor == PlayerColor.black,
+            borderRadius: AppTheme.radiusMd,
+            showBorder: true,
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: AppTheme.accentColor.withValues(alpha: 0.2),
+                    borderRadius: BorderRadius.circular(AppTheme.radiusSm),
+                  ),
+                  child: Text(
+                    'GAME IN PROGRESS',
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      color: AppTheme.accentColor,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'vs $opponentName',
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                    color: textPrimary,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                Text(
+                  'Move ${(summary.moveCount / 2).ceil()}',
+                  style: TextStyle(fontSize: 12, color: textSecondary),
+                ),
+              ],
+            ),
+          ),
+          ElevatedButton(
+            onPressed: resume,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppTheme.primaryColor,
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+              ),
+              elevation: 0,
+            ),
+            child: const Text(
+              'RESUME',
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                fontSize: 12,
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -269,27 +412,30 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
   }
 
+  Future<void> _launchQuickBotGame(BuildContext context, BotProfile bot) async {
+    await ref.read(gameSessionProvider.notifier).startNewGame(
+          playerColor: PlayerColor.white,
+          difficulty: AppConstants.difficultyLevels.firstWhere(
+            (d) => d.elo == bot.elo,
+            orElse: () => AppConstants.difficultyLevels[0],
+          ),
+          timeControl: AppConstants.timeControls[0],
+          gameMode: GameMode.bot,
+          botProfile: bot,
+        );
+    if (!context.mounted) return;
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (context) => const GameScreen()),
+    );
+  }
+
   Widget _buildPlayBotHeroCard(BuildContext context, BotProfile bot) {
     final textPrimary = AppTheme.textPrimaryFor(context);
     final textSecondary = AppTheme.textSecondaryFor(context);
 
     return PremiumCard(
-      onTap: () {
-        ref.read(gameSessionProvider.notifier).startNewGame(
-              playerColor: PlayerColor.white,
-              difficulty: AppConstants.difficultyLevels.firstWhere(
-                (d) => d.elo == bot.elo,
-                orElse: () => AppConstants.difficultyLevels[0],
-              ),
-              timeControl: AppConstants.timeControls[0],
-              gameMode: GameMode.bot,
-              botProfile: bot,
-            );
-        Navigator.push(
-          context,
-          MaterialPageRoute(builder: (context) => const GameScreen()),
-        );
-      },
+      onTap: () => _launchQuickBotGame(context, bot),
       gradient: LinearGradient(
         colors: [
           AppTheme.primaryColor.withValues(alpha: 0.2),
@@ -369,22 +515,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           SizedBox(
             width: double.infinity,
             child: ElevatedButton(
-              onPressed: () {
-                ref.read(gameSessionProvider.notifier).startNewGame(
-                      playerColor: PlayerColor.white,
-                      difficulty: AppConstants.difficultyLevels.firstWhere(
-                        (d) => d.elo == bot.elo,
-                        orElse: () => AppConstants.difficultyLevels[0],
-                      ),
-                      timeControl: AppConstants.timeControls[0],
-                      gameMode: GameMode.bot,
-                      botProfile: bot,
-                    );
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (context) => const GameScreen()),
-                );
-              },
+              onPressed: () => _launchQuickBotGame(context, bot),
               style: ElevatedButton.styleFrom(
                 backgroundColor: AppTheme.primaryColor,
                 foregroundColor: Colors.white,
@@ -658,40 +789,44 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   /// "Review last game" shortcut (shown only if at least one game exists)
   Widget _buildReviewLastGameShortcut(BuildContext context) {
-    final repository = ref.read(gameSessionRepositoryProvider);
-
-    return FutureBuilder<List<GameSession>>(
-      future: repository.getCompletedRealGames(limit: 1),
+    return FutureBuilder<List<GameSessionSummary>>(
+      future: _completedGamesFuture,
       builder: (context, snapshot) {
-        final games = snapshot.data ?? [];
+        final games = snapshot.data ?? const [];
         if (games.isEmpty) return const SizedBox.shrink();
 
         final lastGame = games.first;
         final opponentName = lastGame.gameMode == GameMode.bot
-            ? (lastGame.botProfile?.name ?? 'Bot (${lastGame.difficulty.elo})')
+            ? 'Bot (${lastGame.difficultyElo})'
             : 'Friend';
-        final moveCount = (lastGame.moveHistory.length / 2).ceil();
+        final moveCount = (lastGame.moveCount / 2).ceil();
+
+        Future<void> openReview() async {
+          final session = await ref
+              .read(gameSessionRepositoryProvider)
+              .getSession(lastGame.id);
+          if (!context.mounted || session == null) return;
+          Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (context) => AnalysisScreen(
+                moves: session.moveHistory,
+                startingFen: session.startingFen,
+                gameId: session.id,
+              ),
+            ),
+          );
+        }
 
         return Column(
           children: [
             AppCard(
-              onTap: () {
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (context) => AnalysisScreen(
-                      moves: lastGame.moveHistory,
-                      startingFen: lastGame.startingFen,
-                      gameId: lastGame.id,
-                    ),
-                  ),
-                );
-              },
+              onTap: openReview,
               child: Row(
                 children: [
                   MiniBoard(
-                    fen: lastGame.startingFen,
                     size: 48,
+                    isFlipped: lastGame.playerColor == PlayerColor.black,
                     borderRadius: AppTheme.radiusSm,
                     showBorder: false,
                   ),
@@ -729,21 +864,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                     ),
                   ),
                   TextButton(
-                    onPressed: () {
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (context) => AnalysisScreen(
-                            moves: lastGame.moveHistory,
-                            startingFen: lastGame.startingFen,
-                            gameId: lastGame.id,
-                          ),
-                        ),
-                      );
-                    },
+                    onPressed: openReview,
                     style: TextButton.styleFrom(
                       foregroundColor: AppTheme.royalBlue,
-                      textStyle: TextStyle(
+                      textStyle: const TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.bold,
                       ),

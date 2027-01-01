@@ -556,8 +556,8 @@ class AnalysisNotifier extends StateNotifier<AnalysisState> {
       // Move classification follows Lichess Win-Probability Loss standards.
       for (int i = 0; i < moves.length; i++) {
         // Check cancellation token — save partial results before exiting
-        if (token != _analysisToken) {
-          if (accumulator.length > 0) {
+        if (_isDisposed || token != _analysisToken) {
+          if (!_isDisposed && accumulator.length > 0) {
             state = state.copyWith(
               analyzedMoves: accumulator.moves,
               fullAnalysis: accumulator.build(),
@@ -623,12 +623,14 @@ class AnalysisNotifier extends StateNotifier<AnalysisState> {
           if ((i + 1) % 5 == 0 ||
               bookElapsed.inMilliseconds >= 750 ||
               i == moves.length - 1) {
-            _lastProgressTick = DateTime.now();
-            state = state.copyWith(
-              analysisProgress: (i + 1) / moves.length,
-              analyzedMoves: accumulator.moves,
-              fullAnalysis: accumulator.build(),
-            );
+            if (!_isDisposed && token == _analysisToken) {
+              _lastProgressTick = DateTime.now();
+              state = state.copyWith(
+                analysisProgress: (i + 1) / moves.length,
+                analyzedMoves: accumulator.moves,
+                fullAnalysis: accumulator.build(),
+              );
+            }
           }
           continue;
         }
@@ -651,8 +653,8 @@ class AnalysisNotifier extends StateNotifier<AnalysisState> {
         bool depth8Sufficient = false;
 
         try {
-          if (token != _analysisToken) {
-            if (accumulator.length > 0) {
+          if (_isDisposed || token != _analysisToken) {
+            if (!_isDisposed && accumulator.length > 0) {
               state = state.copyWith(
                 analyzedMoves: accumulator.moves,
                 fullAnalysis: accumulator.build(),
@@ -760,8 +762,8 @@ class AnalysisNotifier extends StateNotifier<AnalysisState> {
         } else {
           // Evaluate the position AFTER the move at depth 8
           try {
-            if (token != _analysisToken) {
-              if (accumulator.length > 0) {
+            if (_isDisposed || token != _analysisToken) {
+              if (!_isDisposed && accumulator.length > 0) {
                 state = state.copyWith(
                   analyzedMoves: accumulator.moves,
                   fullAnalysis: accumulator.build(),
@@ -834,8 +836,8 @@ class AnalysisNotifier extends StateNotifier<AnalysisState> {
         } else {
           // Re-analyze after position at depth 14
           try {
-            if (token != _analysisToken) {
-              if (accumulator.length > 0) {
+            if (_isDisposed || token != _analysisToken) {
+              if (!_isDisposed && accumulator.length > 0) {
                 state = state.copyWith(
                   analyzedMoves: accumulator.moves,
                   fullAnalysis: accumulator.build(),
@@ -966,6 +968,7 @@ class AnalysisNotifier extends StateNotifier<AnalysisState> {
         if ((i + 1) % 5 == 0 ||
             progressElapsed.inMilliseconds >= 750 ||
             isLastPly) {
+          if (_isDisposed || token != _analysisToken) return;
           _lastProgressTick = DateTime.now();
           final isCurrentPly = state.currentMoveIndex == i;
           state = state.copyWith(
@@ -1153,37 +1156,12 @@ class AnalysisNotifier extends StateNotifier<AnalysisState> {
       }
 
       final cachedEval = (cached['evaluation'] as num).toDouble();
-      final isMate = cached['isMate'] as bool? ?? false;
-
-      // If it's a mate position, the classification is always stable
-      if (isMate) {
-        final linesJson = jsonDecode(cached['engine_lines'] as String) as List;
-        final lines =
-            linesJson
-                .map(
-                  (l) => EngineLine(
-                    rank: l['rank'] as int,
-                    evaluation: (l['evaluation'] as num).toDouble(),
-                    depth: l['depth'] as int,
-                    moves: List<String>.from(l['moves']),
-                    isMate: (l['isMate'] as bool?) ?? false,
-                    mateIn: l['mateIn'] as int?,
-                  ),
-                )
-                .toList();
-        return (eval: cachedEval, lines: lines);
-      }
-
-      // For non-mate positions, we need to check if the classification is stable.
-      // Since we don't have the "before" eval here (that's the best move eval),
-      // we can't compute CPL directly. However, the caller will compute CPL from
-      // the before/after pair and make the cutoff decision.
-      //
-      // As a heuristic: if the cached eval is extreme (> 5.0 or < -5.0), the
-      // position is likely won/lost and the classification would be stable.
+      final isMate = (cached['is_mate'] as num?)?.toInt() == 1;
       final evalAbs = cachedEval.abs();
-      if (evalAbs > 5.0) {
-        // Extreme position - classification is stable
+
+      // Accept mate positions, extreme evaluations, and soft-cached moderate
+      // positions (the caller handles CPL cutoff refinement).
+      if (isMate || evalAbs > 5.0 || depth >= softCacheThreshold) {
         final linesJson = jsonDecode(cached['engine_lines'] as String) as List;
         final lines =
             linesJson
@@ -1200,25 +1178,7 @@ class AnalysisNotifier extends StateNotifier<AnalysisState> {
                 .toList();
         return (eval: cachedEval, lines: lines);
       }
-
-      // For moderate evaluations, we can't determine stability without the
-      // before/after pair, so let the caller handle the cutoff decision.
-      // Return the cached result and let the caller decide.
-      final linesJson = jsonDecode(cached['engine_lines'] as String) as List;
-      final lines =
-          linesJson
-              .map(
-                (l) => EngineLine(
-                  rank: l['rank'] as int,
-                  evaluation: (l['evaluation'] as num).toDouble(),
-                  depth: l['depth'] as int,
-                  moves: List<String>.from(l['moves']),
-                  isMate: (l['isMate'] as bool?) ?? false,
-                  mateIn: l['mateIn'] as int?,
-                ),
-              )
-              .toList();
-      return (eval: cachedEval, lines: lines);
+      return null;
     } catch (e) {
       debugPrint('Soft cache lookup failed: $e');
       return null;

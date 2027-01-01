@@ -1,4 +1,5 @@
 import 'package:flutter/widgets.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:chess_master/providers/analysis_provider.dart';
 import 'package:chess_master/providers/puzzle_provider.dart';
 import 'stockfish_service.dart';
@@ -25,6 +26,30 @@ class StockfishLifecycleObserver with WidgetsBindingObserver {
     }
   }
 
+  void _evictUiCaches({bool clearLiveImages = false, bool clearSvg = false}) {
+    PuzzleNotifier.evictCache();
+    try {
+      final cache = PaintingBinding.instance.imageCache;
+      cache.clear();
+      if (clearLiveImages) {
+        cache.clearLiveImages();
+      }
+    } on FlutterError {
+      // No Flutter binding initialized (e.g., headless Dart unit tests).
+    }
+    if (clearSvg) {
+      svg.cache.clear();
+    }
+  }
+
+  @override
+  void didHaveMemoryPressure() {
+    debugPrint(
+      '[LIFECYCLE_BREADCRUMB] Memory pressure warning -> Evicting caches',
+    );
+    _evictUiCaches(clearLiveImages: true, clearSvg: true);
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final service = StockfishService.instance;
@@ -39,7 +64,7 @@ class StockfishLifecycleObserver with WidgetsBindingObserver {
         );
         AnalysisNotifier.cancelRunningAnalysis();
         service.stopAnalysis();
-        PuzzleNotifier.evictCache();
+        _evictUiCaches();
         break;
       case AppLifecycleState.inactive:
         break;
@@ -52,7 +77,7 @@ class StockfishLifecycleObserver with WidgetsBindingObserver {
         );
         AnalysisNotifier.cancelRunningAnalysis();
         service.stopAnalysis();
-        PuzzleNotifier.evictCache();
+        _evictUiCaches(clearSvg: true);
         break;
     }
   }

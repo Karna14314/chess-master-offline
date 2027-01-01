@@ -1,11 +1,13 @@
 #include "stockfish_chess_engine.h"
 
 #include "fixes/fixes.h"
+#include <atomic>
 #include <string>
 
 #include "Stockfish/src/main.h"
 
 #define BUFFER_SIZE 1024
+#define MAX_OUTPUT_QUEUE_SIZE 2048
 
 const char *QUITOK = "quit\n";
 
@@ -13,13 +15,28 @@ int main(int, char **);
 
 char buffer[BUFFER_SIZE + 1];
 char errBuffer[BUFFER_SIZE + 1];
+static std::atomic<bool> g_stockfish_running{false};
+
+struct RunningGuard {
+  ~RunningGuard() { g_stockfish_running.store(false, std::memory_order_release); }
+};
 
 FFI_PLUGIN_EXPORT int stockfish_main() {
+  bool expected = false;
+  if (!g_stockfish_running.compare_exchange_strong(
+          expected, true, std::memory_order_acq_rel)) {
+    return 2; // Previous native engine loop has not exited yet
+  }
+  RunningGuard guard;
+
+  fakeout.set_max_queue_size(MAX_OUTPUT_QUEUE_SIZE);
+  fakeerr.set_max_queue_size(MAX_OUTPUT_QUEUE_SIZE);
   fakein.clear();
   fakeout.clear();
   fakeerr.clear();
   fakeout.reopen();
   fakein.reopen();
+  fakeerr.reopen();
 
   int argc = 1;
   char *argv[] = {(char *)""};
@@ -33,6 +50,7 @@ FFI_PLUGIN_EXPORT int stockfish_main() {
 
   fakeout.close();
   fakein.close();
+  fakeerr.close();
 
   return exitCode;
 }

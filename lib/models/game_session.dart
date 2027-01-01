@@ -152,7 +152,10 @@ class GameSession {
     );
   }
 
-  bool get isWhiteTurn => fen.split(' ')[1] == 'w';
+  bool get isWhiteTurn {
+    final parts = fen.trim().split(' ');
+    return parts.length >= 2 ? parts[1] == 'w' : true;
+  }
   bool get isBlackTurn => !isWhiteTurn;
   bool get isBot => gameMode == GameMode.bot;
   BotProfile? get botProfile =>
@@ -324,10 +327,31 @@ class GameSession {
       );
     }
 
+    final modeIdx = map['gameMode'] as int? ?? 0;
+    final botTypeIdx = map['botType'] as int? ?? 0;
+    final colorIdx = map['playerColor'] as int? ?? 0;
+    Map<String, dynamic>? parsedAnalysisData;
+    if (map['analysisData'] is String && (map['analysisData'] as String).isNotEmpty) {
+      try {
+        final decoded = jsonDecode(map['analysisData'] as String);
+        if (decoded is Map<String, dynamic>) {
+          parsedAnalysisData = decoded;
+        }
+      } catch (_) {
+        parsedAnalysisData = null;
+      }
+    }
+
     return GameSession(
       id: map['id'] as String,
-      gameMode: GameMode.values[map['gameMode'] as int? ?? 0],
-      botType: BotType.values[map['botType'] as int? ?? 0],
+      gameMode:
+          modeIdx >= 0 && modeIdx < GameMode.values.length
+              ? GameMode.values[modeIdx]
+              : GameMode.bot,
+      botType:
+          botTypeIdx >= 0 && botTypeIdx < BotType.values.length
+              ? BotType.values[botTypeIdx]
+              : BotType.simple,
       difficulty: diff,
       timeControl: tc,
       whiteTimeRemaining: Duration(
@@ -336,7 +360,10 @@ class GameSession {
       blackTimeRemaining: Duration(
         milliseconds: map['blackTimeRemainingMs'] as int? ?? 0,
       ),
-      playerColor: PlayerColor.values[map['playerColor'] as int? ?? 0],
+      playerColor:
+          colorIdx >= 0 && colorIdx < PlayerColor.values.length
+              ? PlayerColor.values[colorIdx]
+              : PlayerColor.white,
       whitePlayerName: map['whitePlayerName'] as String? ?? 'White',
       blackPlayerName: map['blackPlayerName'] as String? ?? 'Black',
       fen: map['fen'] as String? ?? '',
@@ -354,10 +381,7 @@ class GameSession {
       ),
       isPuzzle: (map['isPuzzle'] as int? ?? 0) == 1,
       puzzleId: map['puzzleId'] as String?,
-      analysisData:
-          map['analysisData'] != null
-              ? jsonDecode(map['analysisData'] as String)
-              : null,
+      analysisData: parsedAnalysisData,
       isFlipped: (map['isFlipped'] as int? ?? 0) == 1,
       isRecorded: (map['isRecorded'] as int? ?? 0) == 1,
       whiteAccuracy: (map['whiteAccuracy'] as num?)?.toDouble(),

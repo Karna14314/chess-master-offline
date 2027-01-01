@@ -1,3 +1,5 @@
+import 'dart:convert';
+import 'dart:math' as math;
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 import 'package:flutter/foundation.dart';
@@ -30,7 +32,7 @@ class DatabaseService {
 
       return await openDatabase(
         path,
-        version: 13,
+        version: 14,
         onCreate: _onCreate,
         onUpgrade: _onUpgrade,
       );
@@ -425,6 +427,190 @@ class DatabaseService {
         } catch (_) {}
         debugPrint('Added initial_game_elo + normalized legacy ratings');
         break;
+      case 14:
+        await reconcileBlackGameStats(db);
+        break;
+    }
+  }
+
+  /// Idempotently reconciles saved completed real games into `statistics`:
+  /// 1. Reclassifies previously recorded Black wins that were misattributed to
+  ///    `wins_as_white` (v1.0.102 omitted `isPlayerWhite` when recording stats),
+  ///    without dropping `wins_as_white` below recorded White wins.
+  /// 2. Records any completed `isRecorded = 0` games lost to the rapid-Rematch
+  ///    cancellation race and marks them `isRecorded = 1`.
+  /// Never deletes rows or decrements total wins/losses/draws/games.
+  static Future<void> reconcileBlackGameStats(DatabaseExecutor db) async {
+    final statsRows = await db.query('statistics', where: 'id = 1', limit: 1);
+    if (statsRows.isEmpty) return;
+    final stats = statsRows.first;
+
+    final rows = await db.query(
+      'saved_games',
+      columns: [
+        'id',
+        'playerColor',
+        'result',
+        'isRecorded',
+        'startedAtMs',
+        'lastMoveTimeMs',
+      ],
+      where:
+          'COALESCE(isPuzzle, 0) = 0 AND COALESCE(gameMode, 0) NOT IN (2, 3) '
+          'AND result IS NOT NULL',
+    );
+    if (rows.isEmpty) return;
+
+    int recordedWhiteWins = 0;
+    int recordedBlackWins = 0;
+    int unrecordedWinsWhite = 0;
+    int unrecordedWinsBlack = 0;
+    int unrecordedLosses = 0;
+    int unrecordedDraws = 0;
+    int unrecordedTimeSeconds = 0;
+    final unrecordedIds = <String>[];
+
+    for (final row in rows) {
+      final id = row['id'] as String?;
+      final result = row['result'] as String?;
+      if (id == null || result == null || result == 'ongoing') continue;
+      final playerColor = (row['playerColor'] as num?)?.toInt() ?? 0;
+      final isBlack = playerColor == 1;
+      final isRecorded = ((row['isRecorded'] as num?)?.toInt() ?? 0) == 1;
+
+      if (isRecorded) {
+        if (result == 'whiteWins' && !isBlack) {
+          recordedWhiteWins++;
+        } else if (result == 'blackWins' && isBlack) {
+          recordedBlackWins++;
+        }
+        continue;
+      }
+
+      unrecordedIds.add(id);
+      if (result == 'draw') {
+        unrecordedDraws++;
+      } else if ((result == 'whiteWins' && !isBlack) ||
+          (result == 'blackWins' && isBlack)) {
+        if (isBlack) {
+          unrecordedWinsBlack++;
+        } else {
+          unrecordedWinsWhite++;
+        }
+      } else if ((result == 'whiteWins' && isBlack) ||
+          (result == 'blackWins' && !isBlack)) {
+        unrecordedLosses++;
+      }
+
+      final startedAtMs = (row['startedAtMs'] as num?)?.toInt();
+      final lastMoveTimeMs = (row['lastMoveTimeMs'] as num?)?.toInt();
+      if (startedAtMs != null &&
+          lastMoveTimeMs != null &&
+          lastMoveTimeMs > startedAtMs) {
+        unrecordedTimeSeconds += (lastMoveTimeMs - startedAtMs) ~/ 1000;
+      }
+    }
+
+    int unrecordedMoves = 0;
+    if (unrecordedIds.isNotEmpty) {
+      for (final id in unrecordedIds) {
+        final moveRows = await db.query(
+          'saved_games',
+          columns: ['moveHistory'],
+          where: 'id = ?',
+          whereArgs: [id],
+          limit: 1,
+        );
+        if (moveRows.isEmpty) continue;
+        final rawHistory = moveRows.first['moveHistory'] as String?;
+        if (rawHistory == null || rawHistory.isEmpty) continue;
+        try {
+          final decoded = jsonDecode(rawHistory);
+          if (decoded is List) {
+            unrecordedMoves += decoded.length;
+          }
+        } catch (_) {
+          // Malformed moveHistory JSON — keep row intact, skip move count.
+        }
+      }
+    }
+
+    final currentTotalGames = (stats['total_games'] as num?)?.toInt() ?? 0;
+    final currentWins = (stats['wins'] as num?)?.toInt() ?? 0;
+    final currentLosses = (stats['losses'] as num?)?.toInt() ?? 0;
+    final currentDraws = (stats['draws'] as num?)?.toInt() ?? 0;
+    final currentWinsAsWhite = (stats['wins_as_white'] as num?)?.toInt() ?? 0;
+    final currentWinsAsBlack = (stats['wins_as_black'] as num?)?.toInt() ?? 0;
+    final currentTotalMoves = (stats['total_moves'] as num?)?.toInt() ?? 0;
+    final currentTotalTime =
+        (stats['total_game_time_seconds'] as num?)?.toInt() ?? 0;
+
+    int newWinsAsWhite = currentWinsAsWhite;
+    int newWinsAsBlack = currentWinsAsBlack;
+
+    // 1. Shift previously misattributed recorded Black wins into wins_as_black.
+    final unattributedWins = math.max(
+      0,
+      currentWins - (currentWinsAsWhite + currentWinsAsBlack),
+    );
+    int blackDeficit = math.max(0, recordedBlackWins - newWinsAsBlack);
+    if (blackDeficit > 0 && unattributedWins > 0) {
+      final fromUnattributed = math.min(blackDeficit, unattributedWins);
+      newWinsAsBlack += fromUnattributed;
+      blackDeficit -= fromUnattributed;
+    }
+    if (blackDeficit > 0) {
+      final reclassifiableFromWhite = math.max(
+        0,
+        newWinsAsWhite - recordedWhiteWins,
+      );
+      final shift = math.min(blackDeficit, reclassifiableFromWhite);
+      newWinsAsWhite -= shift;
+      newWinsAsBlack += shift;
+    }
+
+    // 2. Add unrecorded completed games.
+    final unrecordedTotal =
+        unrecordedWinsWhite +
+        unrecordedWinsBlack +
+        unrecordedLosses +
+        unrecordedDraws;
+    final colorShiftChanged =
+        newWinsAsWhite != currentWinsAsWhite ||
+        newWinsAsBlack != currentWinsAsBlack;
+
+    if (colorShiftChanged || unrecordedIds.isNotEmpty) {
+      await db.update(
+        'statistics',
+        {
+          'total_games': currentTotalGames + unrecordedTotal,
+          'wins': currentWins + unrecordedWinsWhite + unrecordedWinsBlack,
+          'losses': currentLosses + unrecordedLosses,
+          'draws': currentDraws + unrecordedDraws,
+          'wins_as_white': newWinsAsWhite + unrecordedWinsWhite,
+          'wins_as_black': newWinsAsBlack + unrecordedWinsBlack,
+          'total_moves': currentTotalMoves + unrecordedMoves,
+          'total_game_time_seconds': currentTotalTime + unrecordedTimeSeconds,
+          'last_updated': DateTime.now().millisecondsSinceEpoch,
+        },
+        where: 'id = 1',
+      );
+    }
+
+    for (final id in unrecordedIds) {
+      await db.update(
+        'saved_games',
+        {'isRecorded': 1},
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+    }
+    if (colorShiftChanged || unrecordedIds.isNotEmpty) {
+      debugPrint(
+        'Reconciled Black game stats: '
+        'shiftedWhiteToBlack=${currentWinsAsWhite - newWinsAsWhite}, '
+        'unrecordedGames=$unrecordedTotal',
+      );
     }
   }
 

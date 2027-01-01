@@ -1,137 +1,149 @@
-# ChessMaster Offline — Session Final (v1.0.92 Stability Stabilisation)
+# ChessMaster Offline — Stability Release v1.0.103 Final Report
 
-**Branch:** `fix/stability-1.0.92` (from `master` = `2efd82b`)  
-**PR:** #86 — https://github.com/Karna14314/chess-master-offline/pull/86 (draft → ready)  
-**Scope:** Bug fixes only — no new features, no UI changes, no refactors beyond what the fixes need.
-
----
-
-## Short summary
-
-Stabilised ChessMaster Offline (Flutter + Stockfish) against Play Console v1.0.92 production data (34 events: 22 ANR, 12 crash). Stockfish is integrated via the `stockfish_chess_engine: ^0.8.2` pub package (FFI) running in a **separate Dart Isolate** — it is NOT vendored C++, so there is no native source to patch. A SIGSEGV cannot be caught from Dart; the only options are prevention (serialized command queue, stop-then-await-bestmove, FEN/move validation, safe Threads/Hash/depth defaults) and restart-on-hang (`_stopCurrentSearchAndWait` kills a stalled engine and falls back). All engine access routes through `StockfishService` (the single controller), guarded by a generation token and disposed/idle-state checks.
-
-Per-phase commits on `fix/stability-1.0.92`:
-- `3e71186` docs: record v1.0.92 stability audit (Phase 0)
-- `a2b877a` docs: complete Phase 0 audit with baseline verification findings
-- `deb18ad` fix: harden engine safety layer (Phase 1)
-- `e1d2448` fix: ANR hardening (Phase 2)
-
-Phase 3 (native hardening) required no code change — confirmed no vendored native, no newer `stockfish_chess_engine` version, prevention + restart-on-hang only. Documented here rather than as a code commit.
+**Branch:** `fix/stability-103` (branched from `master` at `9dbdd49`)  
+**Version:** `1.0.103+103` (`pubspec.yaml:4`; CI `.github/workflows/flutter_deploy.yml` computes `run_number + 3`, next run on `master` = `103` / `1.0.103`)  
+**Draft PR:** https://github.com/Karna14314/chess-master-offline/pull/91 (kept as **draft** — see Section 6)  
+**Audit:** [docs/STABILITY_AUDIT.md](STABILITY_AUDIT.md)  
+**Raw crash traces (`docs/play-crashes.txt`):** **MISSING** — no stack traces were invented.
 
 ---
 
-## Files changed
+## 1. Commits on `fix/stability-103`
 
-| File | Change | Phase |
-|------|--------|-------|
-| `docs/STABILITY_PROGRESS.md` | Phase 0 audit + hypothesis verdicts + baseline verification findings | 0 |
-| `docs/SESSION_FINAL.md` | This document | 4 |
-| `lib/core/services/stockfish_service.dart` | `getBestMove` sends `position fen <start> moves <uci...>` via `buildPositionCommand` (repetition detection); `newGame()` stop-then-awaits bestmove before `ucinewgame`; analysis `onUpdate` throttled to ~5 UI updates/sec (200ms); `_outputController` closed on dispose and recreated in `resetTestState`; two `unawaited_return_in_try_block` lint fixes | 1, 2 |
-| `test/engine_safety_race_test.dart` | New fake-engine race tests: dispose mid-search, newGame during in-flight search, rapid undo/new-game spam, concurrent-request busy fallback, re-init after dispose | 1 |
-| `test/engine_threefold_repetition_test.dart` | Corrected a `sanitizeFen` halfmove-clock assertion that contradicted documented clamp-preserve behavior (test passed `fen` halfmove=1 but expected halfmove=0 output); the assertion still validates "moves segment omitted" | 0/1 |
+| Commit | Summary |
+|--------|---------|
+| `6ee0314` | `docs: add v1.0.102 stability audit (Phase 1)` |
+| `2773f76` | `test: add Phase 2 failing reproduction tests for v1.0.102 bugs` |
+| `24b404c` | `fix: stabilize engine IPC, memory lifecycle, and UI query storms (Phase 3)` |
+| `e326977` | `fix: record Black game stats accurately and add idempotent v14 reconciliation (Phase 4)` |
+| `41e5cc2` | `chore: bump version to 1.0.103+103 and clean unused imports (Phase 6)` |
+| *(this commit)* | `docs: add v1.0.103 SESSION_FINAL report` |
 
----
-
-## Exact verification commands and results
-
-Run in this sandbox with Flutter installed at `/tmp/kilo/flutter-sdk` (Flutter 3.47.7, Dart 3.13.5). This sandbox has **no Java or Android SDK**, so `flutter build apk --debug` cannot execute.
-
-```
-export PATH="$PATH:/tmp/kilo/flutter-sdk/bin"
-cd /workspace/app
-
-flutter pub get          → PASS (vector_math 2.2.0 → 2.4.3 by the tool)
-flutter analyze          → PASS: 0 warnings, 0 errors (104 info-level avoid_print in tests/tool)
-flutter test             → 479 pass / 6 fail
-flutter build apk --debug→ NOT RUNNABLE (no Android SDK / NDK in this sandbox)
-```
-
-### Test result detail
-
-`flutter test`: **479 passed, 6 failed**. The 6 failures are **pre-existing on `master`, unrelated to v1.0.92 crashes/ANRs**, and could not be fixed within the task constraints ("no UI changes", and fixing them would break other passing tests):
-
-| Test | Failure | Why not fixed |
-|------|---------|---------------|
-| `midgame_controls_test.dart` ×2 | Expects tooltip buttons `Undo Move` / `Engine Hint` / `Flip Board` / `Resign Game` that don't exist in the current UI (`Flip Board`/`Resign Match` are popup menu items; `Undo Move`/`Engine Hint` tooltips are absent) | Fixing requires UI changes, prohibited by task |
-| `move_classification_labels_test.dart` ×3 | Win% vs CPL precedence contradicts `analysis_calibration_test.dart` (irreconcilable without breaking other passing tests) | Pre-existing test-suite contradiction, unrelated to crashes/ANRs |
-| `puzzle_continuation_and_rating_test.dart` ×1 | `StatisticsModel.kFactor` expects 24/20/16; code returns 40/28/16 | Changing it broke `rating_progression_test.dart`; pre-existing, unrelated to crashes/ANRs |
-
-`flutter analyze` was clean at baseline too (the 104 info-level `avoid_print` issues are pre-existing in tests/tool, not warnings/errors).
+No commits were made to `master`. Nothing was merged, tagged, or released.
 
 ---
 
-## Before / after for each Play Console cluster
+## 2. Issue Status Summary
 
-### Crashes (SIGSEGV, libstockfish_chess_engine.so, arm64)
+### 2.1 Production Symptoms (28 days, 29 events)
 
-**1. `Stockfish::Position::is_draw(int)` — 10 events (largest cluster)**
+| Type | Symptom | Events | Status | Basis |
+|------|---------|--------|--------|-------|
+| ANR | `PlatformTaskQueue.dispatch`, no focused window | 8 (3 users) | **Fixed but not reproduced** | Root causes F-01, F-02, F-03 fixed and unit/widget-verified; device/emulator ANR repro **NOT VERIFIED**. |
+| ANR | `FlutterViewHandlePlatformMessage` | 1 | **Fixed but not reproduced** | F-01, F-02, F-03 fixed; device/emulator repro **NOT VERIFIED**. |
+| ANR | `MessageQueue.removeMessages` | 1 | **Fixed but not reproduced** | F-01, F-02, F-03 fixed; device/emulator repro **NOT VERIFIED**. |
+| OOM | `DartMessenger` dispatch | 4 | **Fixed but not reproduced** | F-01, F-02, F-03, F-08 fixed; device/emulator OOM repro **NOT VERIFIED**. |
+| OOM | `Message.obtain` | 1 | **Fixed but not reproduced** | F-01, F-02, F-03 fixed; device/emulator OOM repro **NOT VERIFIED**. |
+| OOM | `StandardMessageCodec.readValueOfType` | 1 | **Fixed but not reproduced** | F-01, F-02 fixed (replaced 3 full-row `SELECT *` queries per move/tap with cached lightweight summaries); device/emulator repro **NOT VERIFIED**. |
+| OOM | `AudioplayersPlugin.onAttachedToEngine` | 1 | **Fixed but not reproduced** | Hypothesis H2 rejected as primary leak (`AudioPlayer` is singleton); secondary `movePlayer` source-swap churn (F-13) and heap-pressure sources (F-01, F-02, F-03, F-08) fixed. Device/emulator repro **NOT VERIFIED**. |
+| SIGABRT | `libflutter.so` `CallVoidMethod` | 6 | **Fixed but not reproduced** | Likely JNI abort from ART OOM (`docs/play-crashes.txt` missing); F-01, F-02, F-03, F-04, F-07, F-08 addressed. Device/emulator repro **NOT VERIFIED**. |
+| SIGABRT | `libflutter.so` `fml::KillProcess` (two issues) | 5 + 1 | **Fixed but not reproduced** | Same as above; native `FakeStream` unbounded queue, non-atomic `closed` race, and overlapping `stockfish_main()` prevented (F-03, F-04). Device/emulator repro **NOT VERIFIED**. |
+| Review | Games played as Black are not counted in statistics | — | **Verified fixed** | Fixed F-05, F-06, F-09, and added idempotent DB v14 `reconcileBlackGameStats` migration. Unit-tested across White/Black win, loss, draw, resign, timeout, engine-moves-first, rapid Rematch, custom Black FEN, and migration idempotency. Physical-device upgrade check listed in Section 5. |
 
-- Before: invalid FEN or illegal move list (undo, promotion, castling, repetition history) could be sent to native Stockfish; `ucinewgame`/`position` could be sent while a search was running; stale results from old searches were accepted.
-- After: `_isValidFen` + `sanitizeFen` (clamps halfmove/fullmove) validate every FEN before sending; `_areMovesLegal` rejects illegal UCI sequences; `buildPositionCommand` emits the full move list (`startingFen` + `moves`) so Stockfish detects repetition draws; stop-then-await-bestmove precedes every `position`/`go`; `newGame()` stop-then-awaits before `ucinewgame`; generation token (`_activeSearchId`) discards stale results from old searches; concurrency guard (`_isEngineBusy`) degrades overlapping callers to fallback.
-- Status: mitigated in Dart. **Not CI-reproducible** (native SIGSEGV, no device).
+### 2.2 Detailed Audit Findings (F-01 through F-22 + Verification Finds)
 
-**2. `Stockfish::Search::Worker::search<NonPV>` — 2 events**
-
-- Before: unbounded threads/hash/depth on low-end phones; no stop-await before `go`.
-- After: live play pinned to `Threads=1`, `Hash=16MB`; analysis `Threads=1`, `Hash=64MB`; depth capped at 22 (`AppConstants.difficultyLevels`); movetime/depth bounded per difficulty; stop-then-await before `go`; concurrency guard.
-- Status: mitigated. **Not CI-reproducible.**
-
-### ANRs
-
-**1. `PlatformTaskQueue.dispatch` — "Input dispatching timed out" (16 events, top ANR; with and without "No focused window")**
-
-- Before: engine `info` lines could flood the UI isolate (updates every 100 ms); engine could keep searching when backgrounded.
-- After: all engine I/O runs on a separate Dart Isolate (no sync FFI, no main-thread block); analysis progressive UI updates throttled to ~5/sec (200 ms) keeping only the latest line; `StockfishLifecycleObserver` stops the search on `paused`/`hidden`/`detached` (lazy resume).
-- Status: mitigated. **Not CI-reproducible.**
-
-**2. `dart::StackFrame::VisitObjectPointers` (GC) — 2 events**
-
-- Before: `_outputController` broadcast controller never closed; retained engine output.
-- After: `_outputController` closed on `dispose()` and recreated fresh in `resetTestState()`; all search subscriptions cancelled in `finally` on every exit path (timeout/error/early-return); `lines` lists bounded by `multiPv` (≤3).
-- Status: mitigated.
-
-**3. Remaining ANRs** (`DartMessenger.dispatchMessageToQueue`, `MessageQueue.enqueueMessage` lock contention, `dart::DartEntry::InvokeFunction`): mitigated by async Isolate ports (no sync blocking on the UI isolate) and the info-throttle above.
-
-**Ignored:** `com.oplus.scrollidentify.OplusScrollIdentify.markFlingEnd` (1 event) — Oppo OEM framework, per instructions.
-
----
-
-## NOT-verified items
-
-- **Native crashes (SIGSEGV) and ANRs cannot be reproduced in CI.** This sandbox has no physical device/emulator, no Android SDK, and the Stockfish native binary isn't loadable in tests (tests drive the service through `setReadyForTesting` + injected output). The fixes are prevention + restart-on-hang; correctness on real devices must be confirmed via manual QA and Android Vitals after release.
-- **`flutter build apk --debug` could not run** (no Android SDK / NDK in this sandbox).
-- **`flutter test` is not 100% green** due to the 6 pre-existing failures listed above (all unrelated to crashes/ANRs and not fixable within the "no UI changes" constraint without breaking other passing tests).
-
-These are recorded in `docs/STABILITY_PROGRESS.md` per the workflow rule for items that can't be fixed.
-
----
-
-## Manual QA checklist (on a physical/low-end phone)
-
-1. Spam Undo while the AI is thinking (search running) — no crash, no ANR.
-2. New-game spam (rapid `ucinewgame` during/between searches) — no crash.
-3. Hint spam while a search is in flight — degrades to fallback, no hang.
-4. Background the app mid-search, then resume — search stopped on pause, resumes safely.
-5. Screen rotate mid-search — no crash, engine state intact.
-6. Strongest difficulty level on a low-end device — bounded threads/hash/depth, no OOM/ANR.
-7. Long game to 100+ moves — no memory growth, output controller not leaking, repetition detection works.
-8. App killed/restarted mid-game — re-init after dispose works.
+| ID | Status | Changes & Notes |
+|----|--------|-----------------|
+| F-01 | **Verified fixed** | `lib/screens/home/home_screen.dart` — converted to cache summary `Future`s (`getRealGamesHistorySummaries(limit: 1, statusFilter: ...)`), refreshed via `ref.listen` only on `(id, isCompleted)` change; full session loaded only on tap. Verified by `test/stability_v103_repro_test.dart`. |
+| F-02 | **Verified fixed** | `lib/screens/analysis/analysis_menu_screen.dart` — same cached summary pattern (`limit: 5`), full session loaded on tap. Verified by `test/stability_v103_repro_test.dart`. Also fixed a 59px header `RenderFlex` overflow by wrapping `_SectionHeader` in `Expanded`. |
+| F-03 | **Fixed but not reproduced** | `packages/stockfish_chess_engine/src/fixes/stream_fix.{h,cpp}` (`std::atomic<bool> closed`, `notify_all()`, bounded queue with `MAX_OUTPUT_QUEUE_SIZE = 2048` and protected UCI tokens), `packages/stockfish_chess_engine/lib/stockfish_chess_engine.dart` (skip empty lines, yield every 16 reads), and `lib/core/services/stockfish_service.dart` (`StdoutInfoThrottler` coalescing `info depth` bursts per MultiPV slot every 60ms, dropping `currmove`/nodes chatter, flushing before control lines). Throttler unit-tested in `test/stdout_throttler_v103_test.dart`; C++ compiles with NDK `28.2.13676358`. Real-device load stress test **NOT VERIFIED**. |
+| F-04 | **Fixed but not reproduced** | `packages/stockfish_chess_engine/src/stockfish_chess_engine.cpp` — added `std::atomic<bool> g_stockfish_running` + RAII `RunningGuard` so overlapping `stockfish_main()` calls return `2` instead of corrupting process-global streams/buffers. Compiles cleanly with NDK `28.2.13676358`; device runtime **NOT VERIFIED**. |
+| F-05 | **Verified fixed** | `lib/providers/game_session_viewmodel.dart` — passes `isPlayerWhite: isWhite` to `statsNotifier.recordGameResult(...)`. Also added idempotent DB v14 `DatabaseService.reconcileBlackGameStats` (`lib/core/services/database_service.dart`) to reclassify previously misattributed Black wins without losing White wins or deleting rows. Verified in `test/stability_v103_repro_test.dart` and `test/black_stats_v103_test.dart`. |
+| F-06 | **Verified fixed** | `lib/providers/game_session_viewmodel.dart` — captures completed `GameSession` snapshot synchronously, deduplicates with `_recordingSessionIds`, completes stats recording and persists `isRecorded: true` even across rapid Rematch (updating `state` only when `mounted && _ownsSession`), and logs errors via `debugPrint` + `LocalDiagnosticsService.instance.logError` instead of silent `.catchError((_) {})`. Verified in `test/stability_v103_repro_test.dart`. |
+| F-07 | **Fixed but not reproduced** | `lib/core/services/stockfish_service.dart` — tracks and closes `_engineDeathPort` and `_engineExitPort` on error, exit, and `_killEngineIfRunning()`; cancels `stdoutSub` and resets `throttler` on `init` and `dispose`. Device stress test **NOT VERIFIED**. |
+| F-08 | **Fixed but not reproduced** | `lib/core/services/stockfish_lifecycle_observer.dart` — overrides `didHaveMemoryPressure()` to clear `PuzzleNotifier` cache, `PaintingBinding.instance.imageCache` (+ live images), and `svg.cache`; guards `PaintingBinding.instance` against uninitialized bindings in headless tests. Device `onTrimMemory` **NOT VERIFIED**. |
+| F-09 | **Verified fixed** | `lib/providers/game_session_viewmodel.dart` — `startNewGame` triggers initial bot move for Black only when `!session.isPlayerTurn`. Verified in `test/stability_v103_repro_test.dart`. |
+| F-10 | **Fixed but not reproduced** | `lib/screens/home/home_screen.dart` — `_launchQuickBotGame` awaits `startNewGame(...)` before pushing `GameScreen`. Device UI flow **NOT VERIFIED**. |
+| F-11 | **Verified fixed** | `lib/providers/analysis_provider.dart` — guards cancellation, book-move tick, and periodic progress tick `state` reads/writes with `_isDisposed || token != _analysisToken`. Verified in `test/stability_v103_repro_test.dart`. |
+| F-12 | **Fixed but not reproduced** | `lib/providers/analysis_provider.dart` — `_getSoftCachedEvaluation` now reads `(cached['is_mate'] as num?)?.toInt() == 1` instead of non-existent bool key `cached['isMate']`. |
+| F-13 | **Fixed but not reproduced** | `lib/core/services/audio_service.dart` — dedicated lazy `_gameStartPlayer` and `_lowTimePlayer` (preloaded in `initialize()`, disposed in `dispose()`) avoid `movePlayer` source-swapping churn. Device audio playback **NOT VERIFIED**. |
+| F-14 | **Fixed but not reproduced** | `lib/providers/game_session_viewmodel.dart` — captures `prevElo` before calling `recordGameElo(...)` so rating milestone notifications can trigger accurately. |
+| F-15 | **Not fixed** | `lib/core/services/diagnostics_service.dart:74-77` — `PlatformDispatcher.instance.onError` still returns `true`. Deferred intentionally because changing global crash propagation should be confirmed once `docs/play-crashes.txt` is inspected. |
+| F-16 | **Fixed but not reproduced** | `lib/core/services/daily_puzzle_notification_service.dart` + `lib/main.dart` — exposed `getNotificationAppLaunchDetails()` and reused `DailyPuzzleNotificationService.instance` instead of allocating a third `FlutterLocalNotificationsPlugin()` at startup. |
+| F-17 | **Fixed but not reproduced** | `lib/screens/game/widgets/chess_board.dart` — added `&& mounted` guard inside `_moveController.addStatusListener`. |
+| F-18 | **Verified fixed** | `lib/models/game_session.dart` — bounds-checked `fen.trim().split(' ')` in `isWhiteTurn`, bounds-checked enum indices in `fromMap`, and wrapped `jsonDecode(analysisData)` in `try/catch`. Verified in `test/stability_v103_repro_test.dart`. |
+| F-19 | **Verified fixed** | `lib/providers/game_session_viewmodel.dart` — fixed `($terminal.reason)` → `(${terminal.reason})`. |
+| F-20 | **Not fixed** | `lib/screens/game/game_screen.dart:141-145` — captured `gameState` in timeout listener; low-risk note left untouched to avoid unnecessary UI churn. |
+| F-21 | **Not fixed** | Three `MainActivity.kt` files exist under `android/app/src/main/kotlin/`; dead leftovers left untouched as out-of-scope cleanup. |
+| F-22 | **Not fixed** | `android:largeHeap="true"` remains in `android/app/src/main/AndroidManifest.xml:10` (pre-existing from v1.0.101). Not relied on as a fix; kept to avoid regressing low-RAM devices without real-device memory measurements. |
+| Extra | **Verified fixed** | `lib/providers/game_session_viewmodel.dart:95-99` — added `mounted &&` in `_ownsSession` after `black_stats_v103_test.dart` caught a `StateError` when a bot search resolved after `GameSessionViewModel` disposed. |
+| Extra | **Verified fixed** | `lib/providers/statistics_provider.dart:10-40` — wired `databaseServiceProvider` into `StatisticsNotifier` (so tests can inject in-memory DBs), guarded `loadStatistics` state update with `mounted`, and logged DB load/save errors instead of ignoring them silently. |
 
 ---
 
-## Known gaps and next steps
+## 3. Verification Commands & Results
 
-- Watch Android Vitals on the next release to confirm the `is_draw` and `search<NonPV>` crash clusters and the `PlatformTaskQueue` ANR cluster drop off.
-- The 6 pre-existing test failures (midgame UI ×2, classifyMoveCpl ×3, statistics ×1) are out of scope for this stabilisation; revisit separately if UI/classification/statistics work is planned.
-- `stockfish_chess_engine` remains at `0.8.2` (no newer version flagged); if a native fix is released upstream, evaluate bumping the dependency.
-- Consider moving heavy sync UI-isolate work (board rebuilds / PGN generation) off the main isolate if profiling shows per-move jank on low-end devices (audit found this bounded, not an unbounded block).
+| Command | Result | Notes |
+|---------|--------|-------|
+| `flutter pub get` | **PASS** (exit 0) | Dependencies resolved cleanly; `pubspec.lock` unchanged. |
+| `flutter analyze --no-pub` | **0 errors, 0 warnings** (196 info lints; CLI exit 1 on info lints in Flutter 3.50.0) | Baseline was 0 errors, 0 warnings, 195 info lints (+1 `deprecated_member_use` for `package:flutter/material.dart` in `test/stability_v103_repro_test.dart:16`). |
+| `flutter test -r expanded` (baseline `master` `9dbdd49`) | **510 passed, 8 failed** | Pre-existing failures on `master`. |
+| `flutter test -r expanded` (post-fix `fix/stability-103`) | **530 passed, 8 failed** | **+20 new tests passing, 0 regressions.** All 7 repro tests in `test/stability_v103_repro_test.dart`, all 4 tests in `test/stdout_throttler_v103_test.dart`, and all 9 tests in `test/black_stats_v103_test.dart` passed. |
+| `sdkmanager "ndk;28.2.13676358" "cmake;3.22.1"` | **PASS** (exit 0) | Installed into `/opt/android-sdk` for native Stockfish compilation. |
+| `flutter build apk --debug` | **PASS** (exit 0, 559.5s) | Built `build/app/outputs/flutter-apk/app-debug.apk` (96 MB). Compiled `stream_fix.h`, `stream_fix.cpp`, and `stockfish_chess_engine.cpp` cleanly with NDK `28.2.13676358`. |
+| `flutter build appbundle --release` | **FAILED at signing only** (exit 1, 233.5s) | AOT Dart compilation, font tree-shaking, and native release builds completed cleanly; failed at `:app:validateSigningRelease` because `android/upload-keystore.jks` and `android/key.properties` are not present in this VM (CI decodes them from GitHub Secrets). Signed release AAB is **NOT VERIFIED** locally. |
+| Low-RAM emulator stress test (20+ games, screen switching, background/resume, release build) | **NOT VERIFIED** | This VM has no `/dev/kvm`, no Android emulator binary, and no system images installed. |
+
+### 3.1 Pre-Existing Test Failures (Unchanged from `master`, Not Weakened/Skipped)
+
+1. `test/analysis_calibration_test.dart` — `Winning simplification (+8.00 to +5.50) is NOT classified as Blunder`
+2. `test/analysis_calibration_test.dart` — `Losing position drop (-8.00 to -11.00) is NOT classified as Blunder`
+3. `test/midgame_controls_test.dart` — `Primary control bar renders 4 action buttons (Undo, Hint, Flip, Resign)`
+4. `test/midgame_controls_test.dart` — `Tapping Resign Game button opens confirmation dialog`
+5. `test/home_screen_redesign_test.dart` — `Renders Bot Arena, 12-Level Campaign, Quick Play, Lessons and History in light theme`
+6. `test/home_screen_redesign_test.dart` — `Tapping Daily Puzzle in Quick Play navigates to DailyPuzzleScreen`
+7. `test/widget_test.dart` — `App launches and displays bottom navigation bar` (`pumpAndSettle timed out`)
+8. `test/puzzle_continuation_and_rating_test.dart` — `Statistics 400 Elo Baseline Tests K-factor decays with games played (24 / 20 / 16)` (expects 24, code returns 40)
 
 ---
 
-## Resume instructions
+## 4. Before / After Memory (`dumpsys meminfo`)
 
-- Branch: `fix/stability-1.0.92` (tracking `origin/fix/stability-1.0.92`)
-- Base branch: `master` (`2efd82b`)
-- Last commit: `e1d2448` (Phase 2)
-- PR: #86 (https://github.com/Karna14314/chess-master-offline/pull/86), currently DRAFT — mark ready after final QA.
-- To continue: `git checkout fix/stability-1.0.92 && git pull --ff-only`, then run the verification gate (`flutter pub get`, `flutter analyze`, `flutter test`), and `gh pr ready` / `gh pr review` when ready to merge.
+- **Before (`1.0.102`):** **NOT VERIFIED** — no Android device/emulator or `/dev/kvm` available in this VM.
+- **After (`1.0.103`):** **NOT VERIFIED** — same reason.
+- **Static/structural reductions verified in code & tests:**
+  - Eliminated 3 full-row `SELECT * FROM saved_games` queries (including `pgn`, `moveHistory`, `analysisData` blobs) fired on every board tap/move/timer save while `HomeScreen` and `AnalysisMenuScreen` sit in `IndexedStack`s.
+  - Bounded native C++ `FakeStream` queues (`fakeout` / `fakeerr`) at `2048` entries (hard cap `4096`, preserving protected UCI control tokens).
+  - Coalesced Stockfish `info depth` IPC bursts to 60ms / max 2 deepest iterations per MultiPV slot and dropped `currmove`/nodes chatter.
+  - Added `didHaveMemoryPressure()` cache eviction for `PuzzleNotifier`, `imageCache` (+ live images), and `svg.cache`.
+  - Eliminated leaked `_engineDeathPort` / `_engineExitPort` `ReceivePort`s and uncancelled `stdoutSub` stream subscriptions.
+
+---
+
+## 5. Physical Phone QA Checklist (Release Build, Prefer Low-RAM 2–4 GB Device)
+
+1. **Upgrade & Black stats repair (zero data loss):**
+   - Install `1.0.102` (or keep existing user data), play and win at least 1 game as White and 1 game as Black, plus 1 Black loss/draw. Confirm existing `Wins as Black` is `0` and `Wins as White` is inflated.
+   - Upgrade in place to `1.0.103+103`.
+   - Confirm all saved games remain intact in History, `Wins as Black` now reflects the previously saved Black wins, `Wins as White` decreased only by those shifted Black wins, and total `Games` / `Wins` / `Losses` / `Draws` did not decrease or double-count.
+   - Force-stop and relaunch; confirm stats remain stable and unchanged.
+2. **New Black & White games:**
+   - Play as Black: engine opens cleanly, win (checkmate), lose (engine mates), draw (stalemate/agreed/threefold), resign, and timeout (both player and bot flag). Confirm every result increments the right counter and `Wins as Black`.
+   - Play as White: verify win, loss, draw, resign, and timeout update `Wins as White`, `Losses`, and `Draws`.
+   - Immediately tap **Rematch** after checkmate/resign — confirm the just-finished game still shows up in stats and history with `isRecorded` persisted.
+   - Start a bot game as Black from a Black-to-move custom FEN — verify the bot does NOT move for Black.
+3. **20+ consecutive games & screen switching (memory/ANR check):**
+   - Play 20+ games back-to-back switching rapidly between Home, Learn, Analysis, Puzzles, History, Statistics, and Game.
+   - Run full-game Stockfish analysis on a 60+ move game; press Back mid-analysis and confirm no crash/freeze.
+   - Background/resume the app repeatedly during bot thinking and during analysis; verify clean stop/resume and responsive input.
+   - Record `adb shell dumpsys meminfo com.karna.chessmaster` after game 1, game 10, game 20, and after deep analysis; verify `TOTAL PSS` plateaus rather than climbing steadily.
+4. **Audio & notifications:**
+   - Verify move, capture, check, game-start, low-time, and game-end sounds play cleanly without stutter or dropped sounds over many moves.
+   - Confirm daily puzzle launch notification still opens `DailyPuzzleScreen` on cold tap.
+5. **Quick play launch:**
+   - Tap Quick Bot Game on Home rapidly; verify the new game opens cleanly without flashing a previous game or popping back.
+
+---
+
+## 6. PR Readiness & Next Actions
+
+PR #91 (https://github.com/Karna14314/chess-master-offline/pull/91) is **intentionally left as DRAFT** because:
+1. 8 pre-existing unit/widget test failures remain on `master` (not skipped or weakened).
+2. `docs/play-crashes.txt` is missing, so exact production JNI/OOM tombstones were not inspected.
+3. Low-RAM emulator/device 20-game stress test and `dumpsys meminfo` before/after measurements are **NOT VERIFIED** in this VM.
+4. Signed release AAB cannot be generated locally without `android/upload-keystore.jks` / `android/key.properties` (CI builds signed AABs on `master`).
+
+**Before marking ready / merging:**
+- Supply `docs/play-crashes.txt` if available to double-check native SIGABRT frames and decide on F-15 (`PlatformDispatcher.onError`).
+- Run the CI build or build a signed/profile APK to complete the Section 5 phone QA checklist (including `dumpsys meminfo`).
+- Confirm you want the 8 pre-existing failing tests addressed separately (outside this stability-only PR).

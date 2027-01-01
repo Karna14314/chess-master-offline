@@ -216,11 +216,13 @@ void _isolateStdout(SendPort stdoutPort) async {
   });
 
   String previous = '';
+  int readsWithoutYield = 0;
 
   while (true) {
     final pointer = _bindings.stockfish_stdout_read();
 
     if (pointer.address == 0) {
+      readsWithoutYield = 0;
       await Future.delayed(const Duration(milliseconds: 10));
       continue;
     }
@@ -239,7 +241,14 @@ void _isolateStdout(SendPort stdoutPort) async {
     final lines = data.split('\n');
     previous = lines.removeLast();
     for (final line in lines) {
-      stdoutPort.send(line);
+      if (line.isNotEmpty) {
+        stdoutPort.send(line);
+      }
+    }
+    readsWithoutYield++;
+    if (readsWithoutYield >= 16) {
+      readsWithoutYield = 0;
+      await Future<void>.delayed(Duration.zero);
     }
   }
 }
@@ -257,11 +266,13 @@ void _isolateStderr(SendPort stderrPort) async {
   });
 
   String previous = '';
+  int readsWithoutYield = 0;
 
   while (true) {
     final pointer = _bindings.stockfish_stderr_read();
 
     if (pointer.address == 0) {
+      readsWithoutYield = 0;
       await Future.delayed(const Duration(milliseconds: 10));
       continue;
     }
@@ -280,7 +291,14 @@ void _isolateStderr(SendPort stderrPort) async {
     final lines = data.split('\n');
     previous = lines.removeLast();
     for (final line in lines) {
-      stderrPort.send(line);
+      if (line.isNotEmpty) {
+        stderrPort.send(line);
+      }
+    }
+    readsWithoutYield++;
+    if (readsWithoutYield >= 16) {
+      readsWithoutYield = 0;
+      await Future<void>.delayed(Duration.zero);
     }
   }
 }
