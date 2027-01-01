@@ -8,6 +8,7 @@ import 'package:chess_master/providers/engine_provider.dart';
 import 'package:chess_master/providers/statistics_provider.dart';
 import 'package:chess_master/providers/settings_provider.dart';
 import 'package:chess_master/providers/timer_provider.dart';
+import 'package:chess_master/core/services/diagnostics_service.dart';
 import 'package:chess_master/data/repositories/game_session_repository.dart';
 import 'package:chess_master/core/constants/app_constants.dart';
 import 'package:chess_master/services/notification_service.dart';
@@ -32,6 +33,7 @@ class GameSessionViewModel extends StateNotifier<GameSession?> {
   int _sessionGeneration = 0;
   int? _activeSessionGeneration;
   bool _isBotThinking = false;
+  final Set<String> _recordingSessionIds = <String>{};
 
   GameSessionViewModel(this._repository, this._ref) : super(null);
 
@@ -82,14 +84,17 @@ class GameSessionViewModel extends StateNotifier<GameSession?> {
       debugPrint('Failed to save new game session: $e');
     }
 
-    // If bot is White, it starts the game
-    if (gameMode == GameMode.bot && session.playerColor == PlayerColor.black) {
+    // If bot is White and it is White's turn to move, it starts the game.
+    if (gameMode == GameMode.bot &&
+        session.playerColor == PlayerColor.black &&
+        !session.isPlayerTurn) {
       unawaited(_makeBotMove(generation));
     }
   }
 
   bool _ownsSession(int generation, GameSession session) {
-    return generation == _sessionGeneration &&
+    return mounted &&
+        generation == _sessionGeneration &&
         generation == _activeSessionGeneration &&
         state?.id == session.id;
   }
@@ -201,7 +206,9 @@ class GameSessionViewModel extends StateNotifier<GameSession?> {
     _ref.read(streakProvider.notifier).recordActivity();
 
     if (result != null) {
-      unawaited(_recordStatisticsIfNeeded(generation).catchError((_) {}));
+      unawaited(
+        _recordStatisticsIfNeeded(generation, session: updatedSession),
+      );
     } else if (currentSession.gameMode == GameMode.bot &&
         !updatedSession.isPlayerTurn &&
         !_isBotThinking) {
@@ -300,7 +307,7 @@ class GameSessionViewModel extends StateNotifier<GameSession?> {
       final terminal = _terminalResult(board);
       if (terminal != null) {
         debugPrint(
-          'ENGINE: No legal move reported; recording game end ($terminal.reason)',
+          'ENGINE: No legal move reported; recording game end (${terminal.reason})',
         );
         final updated = session.copyWith(
           result: terminal.result,
@@ -309,7 +316,7 @@ class GameSessionViewModel extends StateNotifier<GameSession?> {
         state = updated;
         await _repository.saveSession(updated);
         if (!_ownsSession(generation, updated)) return;
-        unawaited(_recordStatisticsIfNeeded(generation).catchError((_) {}));
+        unawaited(_recordStatisticsIfNeeded(generation, session: updated));
       } else {
         debugPrint(
           'ENGINE: No legal move reported but the board is not terminal; '
@@ -373,6 +380,7 @@ class GameSessionViewModel extends StateNotifier<GameSession?> {
 
   /// Handle time out
   Future<void> handleTimeout(bool isWhiteTimeout) async {
+    final generation = _sessionGeneration;
     final currentSession = state;
     if (currentSession == null || currentSession.isCompleted) return;
 
@@ -387,10 +395,11 @@ class GameSessionViewModel extends StateNotifier<GameSession?> {
 
     state = updatedSession;
     await _repository.saveSession(updatedSession);
-    unawaited(_recordStatisticsIfNeeded().catchError((_) {}));
+    unawaited(_recordStatisticsIfNeeded(generation, session: updatedSession));
   }
 
   Future<void> resign() async {
+    final generation = _sessionGeneration;
     final currentSession = state;
     if (currentSession == null || currentSession.isCompleted) return;
 
@@ -406,10 +415,11 @@ class GameSessionViewModel extends StateNotifier<GameSession?> {
 
     state = updatedSession;
     await _repository.saveSession(updatedSession);
-    unawaited(_recordStatisticsIfNeeded().catchError((_) {}));
+    unawaited(_recordStatisticsIfNeeded(generation, session: updatedSession));
   }
 
   Future<void> handleDraw() async {
+    final generation = _sessionGeneration;
     final currentSession = state;
     if (currentSession == null || currentSession.isCompleted) return;
 
@@ -420,7 +430,7 @@ class GameSessionViewModel extends StateNotifier<GameSession?> {
 
     state = updatedSession;
     await _repository.saveSession(updatedSession);
-    unawaited(_recordStatisticsIfNeeded().catchError((_) {}));
+    unawaited(_recordStatisticsIfNeeded(generation, session: updatedSession));
   }
 
   Future<void> undoMove() async {
@@ -554,115 +564,166 @@ class GameSessionViewModel extends StateNotifier<GameSession?> {
     }
   }
 
-  Future<void> _recordStatisticsIfNeeded([int? sessionGeneration]) async {
+  Future<void> _recordStatisticsIfNeeded(
+    int generation, {
+    GameSession? session,
+  }) async {
+    return _recordStatisticsSnapshot(generation, session: session ?? state);
+  }
+
+  Future<void> _recordStatisticsSnapshot(
+    int generation, {
+    GameSession? session,
+  }) async {
     if (!mounted) return;
-    final generation = sessionGeneration ?? _sessionGeneration;
-    final currentSession = state;
-    if (currentSession == null ||
-        !currentSession.isCompleted ||
-        currentSession.isRecorded ||
-        !_ownsSession(generation, currentSession)) {
+    final snapshot = session;
+    if (snapshot == null ||
+        !snapshot.isCompleted ||
+        snapshot.isRecorded ||
+        _recordingSessionIds.contains(snapshot.id)) {
       return;
     }
-    if (currentSession.gameMode == GameMode.analysis ||
-        currentSession.isPuzzle) {
+    if (snapshot.gameMode == GameMode.analysis || snapshot.isPuzzle) {
       return;
     }
 
-    final isWhite = currentSession.playerColor == PlayerColor.white;
-    final isWin =
-        currentSession.result ==
-        (isWhite ? GameResult.whiteWins : GameResult.blackWins);
-    final isLoss =
-        currentSession.result ==
-        (isWhite ? GameResult.blackWins : GameResult.whiteWins);
-    final isDraw = currentSession.result == GameResult.draw;
+    _recordingSessionIds.add(snapshot.id);
+    try {
+      final isWhite = snapshot.playerColor == PlayerColor.white;
+      final isWin =
+          snapshot.result ==
+          (isWhite ? GameResult.whiteWins : GameResult.blackWins);
+      final isLoss =
+          snapshot.result ==
+          (isWhite ? GameResult.blackWins : GameResult.whiteWins);
+      final isDraw = snapshot.result == GameResult.draw;
 
-    double accuracy = _calculateAccuracy(currentSession);
+      final accuracy = _calculateAccuracy(snapshot);
+      final botElo = snapshot.botProfile?.elo ?? snapshot.difficulty.elo;
+      final statsNotifier = _ref.read(statisticsProvider.notifier);
+      final prevElo = statsNotifier.state.currentGameElo;
 
-    final botElo =
-        currentSession.botProfile?.elo ?? currentSession.difficulty.elo;
-
-    final statsNotifier = _ref.read(statisticsProvider.notifier);
-    await statsNotifier.recordGameResult(
-      isWin: isWin,
-      isLoss: isLoss,
-      isDraw: isDraw,
-      botElo: botElo,
-      moveCount: currentSession.moveHistory.length,
-      gameTimeSeconds:
-          DateTime.now().difference(currentSession.startedAt).inSeconds,
-    );
-    if (!mounted || !_ownsSession(generation, currentSession)) return;
-
-    if (currentSession.gameMode == GameMode.bot) {
-      await statsNotifier.recordGameElo(
-        botElo: botElo,
+      await statsNotifier.recordGameResult(
         isWin: isWin,
         isLoss: isLoss,
         isDraw: isDraw,
+        botElo: botElo,
+        moveCount: snapshot.moveHistory.length,
+        gameTimeSeconds:
+            DateTime.now().difference(snapshot.startedAt).inSeconds,
+        isPlayerWhite: isWhite,
       );
-      if (!mounted || !_ownsSession(generation, currentSession)) return;
 
-      if (currentSession.result != null) {
-        String botId = currentSession.botId ?? '';
-        if (botId.isEmpty) {
+      // Persist isRecorded even if the user immediately started a Rematch so
+      // the completed game is never dropped or double-counted later.
+      final recordedSession = snapshot.copyWith(
+        isRecorded: true,
+        whiteAccuracy: isWhite ? accuracy : null,
+        blackAccuracy: !isWhite ? accuracy : null,
+      );
+
+      if (mounted && snapshot.gameMode == GameMode.bot) {
+        try {
+          await statsNotifier.recordGameElo(
+            botElo: botElo,
+            isWin: isWin,
+            isLoss: isLoss,
+            isDraw: isDraw,
+          );
+        } catch (e, st) {
+          debugPrint('Failed to update ELO for ${snapshot.id}: $e');
+          unawaited(
+            LocalDiagnosticsService.instance.logError(
+              'Failed to update ELO for ${snapshot.id}: $e',
+              stackTrace: st,
+            ),
+          );
+        }
+
+        if (mounted && snapshot.result != null) {
           try {
-            botId =
-                BotProfile.getClosestToElo(currentSession.difficulty.elo).id;
-          } catch (_) {
-            botId = BotProfile.allBots.first.id;
+            String botId = snapshot.botId ?? '';
+            if (botId.isEmpty) {
+              try {
+                botId = BotProfile.getClosestToElo(snapshot.difficulty.elo).id;
+              } catch (_) {
+                botId = BotProfile.allBots.first.id;
+              }
+            }
+            await _ref
+                .read(botProgressProvider.notifier)
+                .recordBotMatch(
+                  botId: botId,
+                  result: snapshot.result!,
+                  isPlayerWhite: isWhite,
+                  usedTakebacks: false,
+                  hintsUsed: snapshot.hintsUsed,
+                );
+            if (mounted && snapshot.campaignLevel != null) {
+              await _ref
+                  .read(botProgressProvider.notifier)
+                  .recordCampaignMatch(
+                    levelNumber: snapshot.campaignLevel!,
+                    result: snapshot.result!,
+                    isPlayerWhite: isWhite,
+                    usedTakebacks: false,
+                    hintsUsed: snapshot.hintsUsed,
+                  );
+            }
+          } catch (e, st) {
+            debugPrint('Failed to record bot progress for ${snapshot.id}: $e');
+            unawaited(
+              LocalDiagnosticsService.instance.logError(
+                'Failed to record bot progress for ${snapshot.id}: $e',
+                stackTrace: st,
+              ),
+            );
           }
         }
-        await _ref
-            .read(botProgressProvider.notifier)
-            .recordBotMatch(
-              botId: botId,
-              result: currentSession.result!,
-              isPlayerWhite: isWhite,
-              usedTakebacks: false,
-              hintsUsed: currentSession.hintsUsed,
-            );
-        if (currentSession.campaignLevel != null) {
-          await _ref
-              .read(botProgressProvider.notifier)
-              .recordCampaignMatch(
-                levelNumber: currentSession.campaignLevel!,
-                result: currentSession.result!,
-                isPlayerWhite: isWhite,
-                usedTakebacks: false,
-                hintsUsed: currentSession.hintsUsed,
-              );
+      }
+
+      if (isWin && mounted) {
+        try {
+          _ref
+              .read(achievementProvider.notifier)
+              .checkWins(difficultyLevel: snapshot.difficulty.level);
+        } catch (e, st) {
+          debugPrint('Failed to check achievements for ${snapshot.id}: $e');
+          unawaited(
+            LocalDiagnosticsService.instance.logError(
+              'Failed to check achievements for ${snapshot.id}: $e',
+              stackTrace: st,
+            ),
+          );
         }
       }
-      if (!mounted || !_ownsSession(generation, currentSession)) return;
-    }
 
-    if (isWin && mounted) {
-      try {
-        _ref
-            .read(achievementProvider.notifier)
-            .checkWins(difficultyLevel: currentSession.difficulty.level);
-      } catch (_) {}
-    }
+      if (mounted && _ownsSession(generation, snapshot)) {
+        state = recordedSession;
+      }
+      await _repository.saveSession(recordedSession);
 
-    if (!mounted) return;
-    final prevElo = statsNotifier.state.currentGameElo;
-
-    if (!_ownsSession(generation, currentSession)) return;
-    final recordedSession = currentSession.copyWith(
-      isRecorded: true,
-      whiteAccuracy: isWhite ? accuracy : null,
-      blackAccuracy: !isWhite ? accuracy : null,
-    );
-    state = recordedSession;
-    await _repository.saveSession(recordedSession);
-    if (!mounted || !_ownsSession(generation, currentSession)) return;
-
-    final newElo = statsNotifier.state.currentGameElo;
-    if (newElo > prevElo &&
-        (newElo % 100 == 0 || (newElo > 1500 && newElo - prevElo > 50))) {
-      NotificationService.instance.showRatingMilestone(newElo);
+      if (mounted) {
+        final newElo = statsNotifier.state.currentGameElo;
+        if (newElo > prevElo &&
+            (newElo % 100 == 0 || (newElo > 1500 && newElo - prevElo > 50))) {
+          try {
+            NotificationService.instance.showRatingMilestone(newElo);
+          } catch (e) {
+            debugPrint('Failed to show rating milestone notification: $e');
+          }
+        }
+      }
+    } catch (e, st) {
+      debugPrint('Failed to record game statistics for ${snapshot.id}: $e');
+      unawaited(
+        LocalDiagnosticsService.instance.logError(
+          'Failed to record game statistics for ${snapshot.id}: $e',
+          stackTrace: st,
+        ),
+      );
+    } finally {
+      _recordingSessionIds.remove(snapshot.id);
     }
   }
 

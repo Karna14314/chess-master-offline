@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:chess_master/models/statistics_model.dart';
 import 'package:chess_master/core/services/database_service.dart';
@@ -7,14 +8,16 @@ import 'package:chess_master/core/constants/app_constants.dart';
 /// Provider for user statistics
 final statisticsProvider =
     StateNotifierProvider<StatisticsNotifier, StatisticsModel>((ref) {
-      return StatisticsNotifier();
+      return StatisticsNotifier(ref.watch(databaseServiceProvider));
     });
 
 /// Statistics state notifier
 class StatisticsNotifier extends StateNotifier<StatisticsModel> {
-  final DatabaseService _db = DatabaseService.instance;
+  final DatabaseService _db;
 
-  StatisticsNotifier() : super(const StatisticsModel()) {
+  StatisticsNotifier([DatabaseService? db])
+    : _db = db ?? DatabaseService.instance,
+      super(const StatisticsModel()) {
     loadStatistics();
   }
 
@@ -22,11 +25,11 @@ class StatisticsNotifier extends StateNotifier<StatisticsModel> {
   Future<void> loadStatistics() async {
     try {
       final statsMap = await _db.getStatistics();
-      if (statsMap != null) {
+      if (statsMap != null && mounted) {
         state = StatisticsModel.fromMap(statsMap);
       }
     } catch (e) {
-      // Keep default state on error
+      debugPrint('Failed to load statistics: $e');
     }
   }
 
@@ -35,7 +38,7 @@ class StatisticsNotifier extends StateNotifier<StatisticsModel> {
     try {
       await _db.updateStatistics(state.toMap());
     } catch (e) {
-      // Handle error silently
+      debugPrint('Failed to save statistics: $e');
     }
   }
 
